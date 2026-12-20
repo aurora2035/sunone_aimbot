@@ -1,17 +1,24 @@
 from __future__ import annotations
 
-from ultralytics import YOLO
+import time
+
 import torch
-import supervision as sv
-from trackers import ByteTrackTracker
+from ultralytics import YOLO
 
 from logic.config_watcher import cfg
 from logic.checks import run_checks
 from logic.logger import logger
+from logic.platform import ensure_windows_dpi_awareness
+
+
+def _device_name() -> str:
+    return str(cfg.AI_device).strip().lower()
+
 
 @torch.inference_mode()
-def perform_detection(model, image, tracker: ByteTrackTracker | None = None):
-    ai_device = str(cfg.AI_device).lower()
+def perform_detection(model, image):
+    """Run one detection on a single BGR frame and return the YOLO result."""
+    ai_device = _device_name()
     kwargs = dict(
         source=image,
         imgsz=cfg.ai_model_image_size,
@@ -30,57 +37,102 @@ def perform_detection(model, image, tracker: ByteTrackTracker | None = None):
         show_conf=False,
         save=False,
         show=False,
-        stream=True
+        stream=False,
+        cfg="logic/game.yaml",
     )
-
-    kwargs["cfg"] = "logic/tracker.yaml" if tracker else "logic/game.yaml"
-
     results = model.predict(**kwargs)
+    if isinstance(results, (list, tuple)):
+        return results[0] if results else None
+    try:
+        return next(iter(results), None)
+    except TypeError:
+        return results
 
-    if tracker:
-        for res in results:
-            det = sv.Detections.from_ultralytics(res)
-            return tracker.update(det)
-    else:
-        return next(results, None)
+
+def warmup(model, image):
+    """Compile kernels / allocate buffers before the first live frame."""
+    if image is None:
+        return
+    try:
+        perform_detection(model, image)
+        if "cpu" not in _device_name() and not cfg.AI_enable_AMD:
+            torch.cuda.synchronize()
+        logger.info("[Runtime] Model warmup complete")
+    except Exception as exc:
+        logger.warning(f"[Runtime] Warmup failed (continuing): {exc}")
+
 
 def init():
+    ensure_windows_dpi_awareness()
     run_checks()
     from logic.capture import capture
     from logic.visual import visuals
     from logic.frame_parser import frameParser
     from logic.hotkeys_watcher import hotkeys_watcher
+    from logic.mouse import mouse
     from logic.shooting import shooting
 
-    tracker = ByteTrackTracker() if not cfg.disable_tracker else None
-    
     try:
         model = YOLO(f"models/{cfg.AI_model_name}", task="detect")
     except Exception as e:
         logger.error(f"An error occurred when loading the AI model:\n{e}")
         raise SystemExit(0)
-        
-    while True:
-        image = capture.get_new_frame()
 
+    # Let the capture thread produce its first frame, then warm up the model
+    # and refresh the monitor geometry used for angular aim conversion.
+    warmup_image, _ = capture.get_frame_with_time()
+    mouse.refresh_monitor_size()
+    mouse.update_settings()
+    warmup(model, warmup_image)
+
+    last_log = time.perf_counter()
+    frames = 0
+    infer_ms_total = 0.0
+    while True:
+        image, frame_time = capture.get_frame_with_time()
         if image is None:
             continue
 
+        raw_image = image
         if cfg.circle_capture:
-            image = capture.convert_to_circle(image)
+            image = capture.convert_to_circle(raw_image)
 
         if hotkeys_watcher.app_pause != 0:
             visuals.clear()
-            shooting.shoot(False, False)
+            shooting.submit(False, False)
+            mouse.notify_no_target(frame_time, grace_ms=0.0)
             if cfg.show_window or cfg.show_overlay:
                 visuals.submit_frame(image)
             continue
 
-        result = perform_detection(model, image, tracker)
-        frameParser.parse(result)
+        infer_start = time.perf_counter()
+        result = perform_detection(model, image)
+        infer_done = time.perf_counter()
+
+        # Use the frame capture timestamp, not the post-inference time, so the
+        # controller's dt reflects the real spacing between observations.
+        frameParser.parse(
+            result,
+            timestamp=frame_time if frame_time is not None else infer_start,
+            image=raw_image,
+        )
 
         if cfg.show_window or cfg.show_overlay:
             visuals.submit_frame(image)
+
+        frames += 1
+        infer_ms_total += (infer_done - infer_start) * 1000.0
+        now = time.perf_counter()
+        if now - last_log >= 5.0:
+            elapsed = now - last_log
+            logger.info(
+                "[Runtime] loop_fps=%.1f capture_fps=%.1f infer_ms=%.2f",
+                frames / elapsed, capture.capture_fps_estimate(), infer_ms_total / max(frames, 1),
+            )
+            last_log = now
+            frames = 0
+            infer_ms_total = 0.0
+
 
 if __name__ == "__main__":
     init()

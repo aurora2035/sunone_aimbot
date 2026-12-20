@@ -1,0 +1,194 @@
+"""Per-game calibration profiles and optional foreground game detection.
+
+Different FPS titles convert the same mouse counts into very different view
+rotations (yaw constants) and render different fields of view.  Using one
+global sensitivity/FOV for every game is the main reason aim feels
+inconsistent between Overwatch 2 and CS2.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import platform
+from typing import Any, Optional
+
+
+# Executable basename match is authoritative (avoids false positives on browser
+# tabs or folders whose title mentions a game).
+GAME_EXE_NAMES = {
+    "cs2": ("cs2.exe",),
+    "ow2": ("overwatch.exe",),
+}
+
+# Window-title keywords used only when exe path cannot be queried (e.g., an
+# elevated game process blocking OpenProcess).
+GAME_TITLE_KEYWORDS = {
+    "cs2": ("counter-strike 2", "counter-strike: 2", "反恐精英"),
+    "ow2": ("overwatch", "守望先锋"),
+}
+
+SUPPORTED_PROFILES = ("auto", "custom", "cs2", "ow2", "legacy")
+
+ASPECT_RATIOS = {
+    "auto": 0.0,
+    "4:3": 4.0 / 3.0,
+    "16:10": 16.0 / 10.0,
+    "16:9": 16.0 / 9.0,
+}
+
+
+def _float(cfg: Any, name: str, fallback: float) -> float:
+    try:
+        value = float(getattr(cfg, name, fallback))
+    except (TypeError, ValueError):
+        return fallback
+    return value if value == value and abs(value) != float("inf") else fallback
+
+
+def _aspect_ratio(cfg: Any, name: str) -> float:
+    raw = str(getattr(cfg, name, "auto")).strip().lower()
+    if raw in ASPECT_RATIOS:
+        return ASPECT_RATIOS[raw]
+    if ":" in raw:
+        try:
+            w, h = raw.split(":", 1)
+            ratio = float(w) / float(h)
+            if ratio > 0.1:
+                return ratio
+        except (ValueError, ZeroDivisionError):
+            pass
+    return 0.0
+
+
+def _window_title_and_exe() -> tuple[str, str]:
+    if platform.system() != "Windows":
+        return "", ""
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return "", ""
+        length = user32.GetWindowTextLengthW(hwnd)
+        title_buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, title_buf, length + 1)
+        title = title_buf.value or ""
+
+        exe = ""
+        pid = ctypes.c_ulong(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if handle:
+                try:
+                    size = ctypes.c_ulong(1024)
+                    path_buf = ctypes.create_unicode_buffer(1024)
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, path_buf, ctypes.byref(size)):
+                        exe = path_buf.value or ""
+                finally:
+                    kernel32.CloseHandle(handle)
+        return title, exe
+    except Exception:
+        return "", ""
+
+
+def match_game_from_window(title: str, exe: str) -> Optional[str]:
+    """Identify ``"cs2"`` / ``"ow2"`` from a window title and executable path."""
+    exe_base = os.path.basename(exe.strip()).lower() if exe else ""
+    if exe_base:
+        for game, names in GAME_EXE_NAMES.items():
+            if exe_base in names:
+                return game
+        # Exe path succeeded and is a known non-game process (e.g. browser/IDE):
+        # do not misclassify from a webpage or folder title.
+        return None
+
+    title_lower = (title or "").strip().lower()
+    if not title_lower:
+        return None
+    for game, keywords in GAME_TITLE_KEYWORDS.items():
+        if any(kw in title_lower for kw in keywords):
+            return game
+    return None
+
+
+def detect_foreground_game() -> Optional[str]:
+    """Return ``"cs2"`` / ``"ow2"`` when the foreground window matches."""
+    title, exe = _window_title_and_exe()
+    return match_game_from_window(title, exe)
+
+
+def resolve_profile(cfg: Any, detected_game: Optional[str] = None) -> str:
+    """Return the effective profile name (never ``"auto"``)."""
+    configured = str(getattr(cfg, "aim_game_profile", "auto")).strip().lower()
+    if configured not in SUPPORTED_PROFILES:
+        configured = "auto"
+    if configured == "auto":
+        return detected_game if detected_game in ("cs2", "ow2") else "custom"
+    return configured
+
+
+def resolve_team_filter(cfg: Any, detected_game: Optional[str] = None) -> str:
+    """Return the concrete team color filter mode for the active game."""
+    from logic.team_filter import resolve_team_filter_mode
+
+    profile = resolve_profile(cfg, detected_game)
+    return resolve_team_filter_mode(
+        str(getattr(cfg, "aim_team_filter", "auto")),
+        profile if profile in ("cs2", "ow2") else detected_game,
+    )
+
+
+def profile_overrides(cfg: Any, profile: str) -> dict[str, float]:
+    """Per-game overrides; a sensitivity of 0 means "use mouse_sensitivity"."""
+    if profile == "cs2":
+        sensitivity = _float(cfg, "aim_cs2_sensitivity", 0.0)
+        aspect = _aspect_ratio(cfg, "aim_cs2_aspect")
+        default_hfov = 90.0 if abs(aspect - 4.0 / 3.0) < 1e-3 else 106.26
+        hfov = _float(cfg, "aim_cs2_horizontal_fov", default_hfov)
+        # If user kept 16:9 default 106.26 while switching aspect to 4:3 stretched,
+        # convert 106.26 -> 90.0 automatically unless user specified a custom FOV.
+        if abs(aspect - 4.0 / 3.0) < 1e-3 and abs(hfov - 106.26) < 0.05:
+            hfov = 90.0
+        return {
+            "sensitivity": sensitivity if sensitivity > 0.0 else _float(cfg, "mouse_sensitivity", 1.0),
+            "horizontal_fov": hfov,
+            "vertical_fov": _float(cfg, "aim_cs2_vertical_fov", 0.0),
+            "aspect_ratio": aspect,
+            "vertical_scale": _float(cfg, "aim_cs2_vertical_scale", 1.0),
+            "counts_scale": _float(cfg, "aim_cs2_counts_scale", 1.0),
+            "yaw": 0.022,
+        }
+    if profile == "ow2":
+        sensitivity = _float(cfg, "aim_ow2_sensitivity", 0.0)
+        return {
+            "sensitivity": sensitivity if sensitivity > 0.0 else _float(cfg, "mouse_sensitivity", 1.0),
+            "horizontal_fov": _float(cfg, "aim_ow2_horizontal_fov", 103.0),
+            "vertical_fov": _float(cfg, "aim_ow2_vertical_fov", 0.0),
+            "aspect_ratio": 0.0,
+            "vertical_scale": _float(cfg, "aim_ow2_vertical_scale", 1.0),
+            "counts_scale": _float(cfg, "aim_ow2_counts_scale", 1.0),
+            "yaw": 0.0066,
+        }
+    if profile == "legacy":
+        return {
+            "sensitivity": _float(cfg, "mouse_sensitivity", 1.0),
+            "horizontal_fov": _float(cfg, "aim_horizontal_fov", 106.26),
+            "vertical_fov": _float(cfg, "aim_vertical_fov", 0.0),
+            "aspect_ratio": 0.0,
+            "vertical_scale": _float(cfg, "aim_vertical_scale", 1.0),
+            "counts_scale": _float(cfg, "aim_counts_scale", 1.0),
+            "yaw": 0.022,
+        }
+    # custom
+    return {
+        "sensitivity": _float(cfg, "mouse_sensitivity", 1.0),
+        "horizontal_fov": _float(cfg, "aim_horizontal_fov", 106.26),
+        "vertical_fov": _float(cfg, "aim_vertical_fov", 0.0),
+        "aspect_ratio": 0.0,
+        "vertical_scale": _float(cfg, "aim_vertical_scale", 1.0),
+        "counts_scale": _float(cfg, "aim_counts_scale", 1.0),
+        "yaw": _float(cfg, "aim_yaw_per_count", 0.022),
+    }

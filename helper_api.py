@@ -56,7 +56,7 @@ FIELD_MAP: dict[str, tuple[str, str, str, Any]] = {
     "hideout_targets": ("Aim", "hideout_targets", "bool", True),
     "disable_headshot": ("Aim", "disable_headshot", "bool", False),
     "disable_prediction": ("Aim", "disable_prediction", "bool", False),
-    "prediction_interval": ("Aim", "prediction_interval", "float", 0.3),
+    "prediction_interval": ("Aim", "prediction_interval", "float", 2.0),
     "hotkey_exit": ("Hotkeys", "hotkey_exit", "str", "F2"),
     "hotkey_pause": ("Hotkeys", "hotkey_pause", "str", "F3"),
     "hotkey_reload_config": ("Hotkeys", "hotkey_reload_config", "str", "F4"),
@@ -73,7 +73,7 @@ FIELD_MAP: dict[str, tuple[str, str, str, Any]] = {
     "auto_shoot": ("Shooting", "auto_shoot", "bool", False),
     "triggerbot": ("Shooting", "triggerbot", "bool", False),
     "force_click": ("Shooting", "force_click", "bool", False),
-    "bscope_multiplier": ("Shooting", "bscope_multiplier", "float", 1.0),
+    "bscope_multiplier": ("Shooting", "bScope_multiplier", "float", 1.0),
     "arduino_move": ("Arduino", "arduino_move", "bool", False),
     "arduino_shoot": ("Arduino", "arduino_shoot", "bool", False),
     "arduino_port": ("Arduino", "arduino_port", "str", "COM3"),
@@ -108,6 +108,19 @@ FIELD_MAP: dict[str, tuple[str, str, str, Any]] = {
     "debug_window_scale_percent": ("Debug window", "debug_window_scale_percent", "int", 100),
     "debug_window_screenshot_key": ("Debug window", "debug_window_screenshot_key", "str", "F12"),
 }
+
+# Extend the helper field map from the side-effect-free config schema so
+# new aim/capture options are exposed and persisted without reading config.ini
+# from the process cwd on import.
+try:
+    from logic.config_schema import OPTION_SPECS as _OPTION_SPECS
+
+    for _section, _option, _kind, _default in _OPTION_SPECS:
+        _key = _option.lower()
+        if _key not in FIELD_MAP:
+            FIELD_MAP[_key] = (_section, _option, _kind, _default)
+except Exception:  # pragma: no cover - helper stays usable without runtime config
+    pass
 
 
 class ConfigUpdateRequest(BaseModel):
@@ -302,7 +315,13 @@ def _read_value(parser: configparser.ConfigParser, section: str, option: str, va
     if value_type == "bool":
         return parser.getboolean(section, option, fallback=default)
     if value_type == "int":
-        return parser.getint(section, option, fallback=default)
+        raw = parser.get(section, option, fallback=None)
+        if raw is None:
+            return default
+        try:
+            return int(float(str(raw).strip()))
+        except (TypeError, ValueError):
+            return default
     if value_type == "float":
         return parser.getfloat(section, option, fallback=default)
     return parser.get(section, option, fallback=default)
@@ -312,7 +331,7 @@ def _coerce_value(value: Any, value_type: str) -> Any:
     if value_type == "bool":
         return _as_bool(value)
     if value_type == "int":
-        return int(value)
+        return int(float(value))
     if value_type == "float":
         return float(value)
     return str(value)

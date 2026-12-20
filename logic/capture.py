@@ -8,6 +8,7 @@ import numpy as np
 
 from logic.config_watcher import cfg
 from logic.logger import logger
+from logic.platform import IS_WINDOWS, ensure_windows_dpi_awareness
 
 
 class Capture(threading.Thread):
@@ -15,20 +16,30 @@ class Capture(threading.Thread):
         super().__init__()
         self.daemon = True
         self.name = "Capture"
-        
+
+        ensure_windows_dpi_awareness()
         self.print_startup_messages()
-        
+
         self._custom_region = []
         self._offset_x = None
         self._offset_y = None
-        
+
         self.screen_x_center = int(cfg.detection_window_width / 2)
         self.screen_y_center = int(cfg.detection_window_height / 2)
 
         self.frame_queue = queue.Queue(maxsize=1)
+        self._frame_lock = threading.Lock()
+        self._frame_cond = threading.Condition(self._frame_lock)
+        self._latest_frame = None
+        self._latest_frame_id = 0
+        self._latest_frame_time = None
+        self._latest_frame_shape = None
+        self._last_frame_id = 0
+        self._capture_times = []
 
         self._backend_lock = threading.RLock()
         self._capture_backend = self._selected_backend()
+        self._publish_mode = self._read_publish_mode()
         self._settings_snapshot = self._capture_settings_snapshot()
         self._frame_interval = self._calculate_frame_interval()
 
@@ -38,12 +49,18 @@ class Capture(threading.Thread):
         self.sct = None
         self._circle_mask = None
         self._circle_mask_shape = None
+        self._monitor_region = None
 
         self.running = True
 
         if self._capture_backend is None:
             raise SystemExit(1)
         self._setup_backend()
+
+    @staticmethod
+    def _read_publish_mode():
+        mode = str(getattr(cfg, "capture_publish_mode", "latest")).strip().lower()
+        return mode if mode in {"latest", "queue"} else "latest"
 
     def _selected_backend(self):
         enabled = []
@@ -70,7 +87,9 @@ class Capture(threading.Thread):
             cfg.capture_fps,
             cfg.bettercam_monitor_id,
             cfg.bettercam_gpu_id,
+            int(getattr(cfg, "bettercam_max_buffer_len", 4)),
             cfg.Obs_camera_id,
+            self._read_publish_mode(),
         )
 
     def _calculate_frame_interval(self):
@@ -103,11 +122,12 @@ class Capture(threading.Thread):
     def setup_bettercam(self):
         import bettercam
 
+        max_buf = max(1, int(getattr(cfg, "bettercam_max_buffer_len", 4)))
         self.bc = bettercam.create(
             device_idx=cfg.bettercam_gpu_id,
             output_idx=cfg.bettercam_monitor_id,
             output_color="BGR",
-            max_buffer_len=16,
+            max_buffer_len=max_buf,
             region=None
         )
         region = self.calculate_screen_offset(
@@ -120,13 +140,14 @@ class Capture(threading.Thread):
                 region=region,
                 target_fps=cfg.capture_fps
             )
+        self._monitor_region = region
 
     def setup_obs(self):
         camera_id = self.find_obs_virtual_camera() if cfg.Obs_camera_id == 'auto' else int(cfg.Obs_camera_id) if cfg.Obs_camera_id.isdigit() else None
         if camera_id is None or camera_id < 0:
             logger.info('[Capture] OBS Virtual Camera not found')
             exit(0)
-        
+
         self.obs_camera = cv2.VideoCapture(camera_id)
         self.obs_camera.set(cv2.CAP_PROP_FRAME_WIDTH, cfg.detection_window_width)
         self.obs_camera.set(cv2.CAP_PROP_FRAME_HEIGHT, cfg.detection_window_height)
@@ -135,6 +156,7 @@ class Capture(threading.Thread):
     def setup_mss(self):
         left, top, width, height = self.calculate_mss_offset()
         self.monitor = {"left": left, "top": top, "width": width, "height": height}
+        self._monitor_region = (left, top, left + width, top + height)
 
     def run(self):
         next_frame_at = time.perf_counter()
@@ -143,6 +165,8 @@ class Capture(threading.Thread):
                 frame = self.capture_frame()
                 if frame is not None:
                     self._publish_frame(frame)
+                elif self._capture_backend == "bettercam":
+                    time.sleep(0.001)
 
                 if self._capture_backend != "bettercam":
                     next_frame_at = self._sleep_until_next_frame(next_frame_at)
@@ -177,14 +201,25 @@ class Capture(threading.Thread):
         return None
 
     def _publish_frame(self, frame):
-        try:
-            self.frame_queue.put_nowait(frame)
-        except queue.Full:
+        captured_at = time.perf_counter()
+        with self._frame_cond:
+            self._latest_frame = frame
+            self._latest_frame_id += 1
+            self._latest_frame_time = captured_at
+            self._latest_frame_shape = frame.shape[:2]
+            self._capture_times.append(captured_at)
+            if len(self._capture_times) > 120:
+                del self._capture_times[:60]
+            self._frame_cond.notify_all()
+        if self._publish_mode == "queue":
             try:
-                self.frame_queue.get_nowait()
-            except queue.Empty:
-                pass
-            self.frame_queue.put_nowait(frame)
+                self.frame_queue.put_nowait(frame)
+            except queue.Full:
+                try:
+                    self.frame_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                self.frame_queue.put_nowait(frame)
 
     def _sleep_until_next_frame(self, next_frame_at):
         next_frame_at += self._frame_interval
@@ -196,11 +231,50 @@ class Capture(threading.Thread):
         return next_frame_at
 
     def get_new_frame(self):
+        if self._publish_mode == "latest":
+            with self._frame_cond:
+                if self._latest_frame is None or self._latest_frame_id == self._last_frame_id:
+                    self._frame_cond.wait(timeout=0.05)
+                if not self.running:
+                    return None
+                frame = self._latest_frame
+                frame_id = self._latest_frame_id
+                captured_at = self._latest_frame_time
+                if frame is None or frame_id == self._last_frame_id:
+                    return None
+                self._last_frame_id = frame_id
+                self.last_frame_time = captured_at
+                return frame
         try:
-            return self.frame_queue.get(timeout=1)
+            frame = self.frame_queue.get(timeout=0.1)
+            self.last_frame_time = time.perf_counter()
+            return frame
         except queue.Empty:
             return None
-    
+
+    def get_frame_with_time(self):
+        frame = self.get_new_frame()
+        if frame is None:
+            return None, None
+        return frame, getattr(self, "last_frame_time", None)
+
+    def capture_fps_estimate(self):
+        with self._frame_lock:
+            times = list(self._capture_times)
+        if len(times) < 2:
+            return 0.0
+        if time.perf_counter() - times[-1] > 1.0:
+            return 0.0
+        span = times[-1] - times[0]
+        return (len(times) - 1) / span if span > 0 else 0.0
+
+    def frame_size(self):
+        with self._frame_lock:
+            shape = self._latest_frame_shape
+        if shape:
+            return int(shape[1]), int(shape[0])
+        return int(cfg.detection_window_width), int(cfg.detection_window_height)
+
     def restart(self):
         with self._backend_lock:
             new_backend = self._selected_backend()
@@ -213,6 +287,7 @@ class Capture(threading.Thread):
 
             self._release_backend()
             self._capture_backend = new_backend
+            self._publish_mode = self._read_publish_mode()
             self._setup_backend()
             self._clear_frame_queue()
 
@@ -241,6 +316,13 @@ class Capture(threading.Thread):
         return (left, top, left + width, top + height)
 
     def _clear_frame_queue(self):
+        with self._frame_cond:
+            self._latest_frame = None
+            self._latest_frame_id += 1
+            self._latest_frame_time = None
+            self._latest_frame_shape = None
+            self._last_frame_id = self._latest_frame_id
+            self._frame_cond.notify_all()
         while True:
             try:
                 self.frame_queue.get_nowait()
@@ -282,13 +364,28 @@ class Capture(threading.Thread):
         return next((m for m in monitors if m.is_primary), monitors[0])
 
     def get_primary_display_resolution(self):
-        monitor = self.get_primary_display()
-        return monitor.width, monitor.height
-            
+        try:
+            monitor = self.get_primary_display()
+            if monitor.width > 0 and monitor.height > 0:
+                return int(monitor.width), int(monitor.height)
+        except Exception:
+            pass
+        if IS_WINDOWS:
+            try:
+                import ctypes
+                user32 = ctypes.windll.user32
+                w = int(user32.GetSystemMetrics(0))
+                h = int(user32.GetSystemMetrics(1))
+                if w > 0 and h > 0:
+                    return w, h
+            except Exception:
+                pass
+        raise RuntimeError("[Capture] No displays found.")
+
     def find_obs_virtual_camera(self):
         max_tested = 20
         obs_camera_name = 'DSHOW'
-        
+
         for i in range(max_tested):
             cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
             if not cap.isOpened():
@@ -299,7 +396,7 @@ class Capture(threading.Thread):
                 return i
             cap.release()
         return -1
-    
+
     def print_startup_messages(self):
         version = 0
         try:
@@ -318,7 +415,7 @@ Hotkeys:
 [{cfg.hotkey_pause}] - PAUSE AIM
 [{cfg.hotkey_reload_config}] - Reload config
 """)
-    
+
     def convert_to_circle(self, image):
         height, width = image.shape[:2]
         shape = (height, width)
@@ -328,9 +425,11 @@ Hotkeys:
             self._circle_mask = mask
             self._circle_mask_shape = shape
         return cv2.bitwise_and(image, image, mask=self._circle_mask)
-    
+
     def Quit(self):
         self.running = False
+        with self._frame_cond:
+            self._frame_cond.notify_all()
         with self._backend_lock:
             self._release_backend()
         self.join()

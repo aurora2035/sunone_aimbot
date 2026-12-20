@@ -1,12 +1,19 @@
 from ctypes import *
 from os import path
 
+from logic.logger import logger
+
 class GhubMouse:
     def __init__(self):
         self.basedir = path.dirname(path.abspath(__file__))
         self.dlldir = path.join(self.basedir, 'ghub_mouse.dll')
         self.gm = CDLL(self.dlldir)
         self.gmok = self.gm.mouse_open()
+        if not self.gmok:
+            logger.warning(
+                "[GHub] ghub_mouse.dll mouse_open() returned 0; falling back to Win32 SendInput "
+                "(easily flagged by AC). Install/run older compatible LGHUB or switch to hardware HID."
+            )
 
     @staticmethod
     def _ghub_SendInput(*inputs):

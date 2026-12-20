@@ -603,8 +603,17 @@ function App() {
             help: "MSS is usually the safest default."
           },
           { key: "capture_fps", label: "Capture FPS", type: "number", min: 1, max: 240, step: 1, help: "Higher FPS reduces latency but costs CPU/GPU." },
+          {
+            key: "capture_publish_mode",
+            label: "Frame publish mode",
+            type: "select",
+            options: [{ value: "latest", label: "Latest frame (lowest latency)" }, { value: "queue", label: "Queue (legacy)" }],
+            advanced: true,
+            help: "Latest drops stale queued frames when inference runs slower than capture."
+          },
           { key: "bettercam_monitor_id", label: "Bettercam monitor ID", type: "number", step: 1, advanced: true, visible: config.capture_method === "bettercam" },
           { key: "bettercam_gpu_id", label: "Bettercam GPU ID", type: "number", step: 1, advanced: true, visible: config.capture_method === "bettercam" },
+          { key: "bettercam_max_buffer_len", label: "Bettercam buffer len", type: "number", min: 1, max: 64, step: 1, advanced: true, visible: config.capture_method === "bettercam", help: "Lower buffer length reduces stale frame latency (2-4 recommended)." },
           { key: "obs_camera_id", label: "OBS camera ID", type: "select", options: meta?.obs_camera_options || ["auto"], advanced: true, visible: config.capture_method === "obs" }
         ]
       },
@@ -613,12 +622,105 @@ function App() {
         title: "Aim & Hotkeys",
         description: "Core aiming behavior and keyboard/mouse bindings.",
         fields: [
+          { key: "aim_mode", label: "Aim mode", type: "select", options: [{ value: "angular", label: "Angular (game FOV + yaw)" }, { value: "legacy", label: "Legacy (FOV width / DPI)" }], help: "Angular mode converts screen pixels to view angles using the game's FOV and sensitivity yaw. Legacy keeps the original scaling." },
+          {
+            key: "aim_game_profile",
+            label: "Game profile",
+            type: "select",
+            options: [
+              { value: "auto", label: "Auto (detect CS2 / OW2, fallback Custom)" },
+              { value: "cs2", label: "CS2 (yaw 0.022)" },
+              { value: "ow2", label: "Overwatch 2 (yaw 0.0066)" },
+              { value: "custom", label: "Custom" },
+              { value: "legacy", label: "Legacy (yaw 0.022)" }
+            ],
+            visible: config.aim_mode === "angular",
+            help: "Auto switches CS2/OW2 profiles by foreground window and falls back to Custom for other games."
+          },
+          { key: "aim_yaw_per_count", label: "Yaw deg / count", type: "number", step: 0.0001, min: 0.0001, advanced: true, visible: config.aim_mode === "angular" && (config.aim_game_profile === "custom" || config.aim_game_profile === "auto") },
+          { key: "aim_horizontal_fov", label: "Horizontal FOV", type: "number", step: 0.1, min: 1, max: 179, visible: config.aim_mode === "angular" && (config.aim_game_profile === "custom" || config.aim_game_profile === "auto"), help: "Full-screen horizontal field of view in degrees (not the capture window)." },
+          { key: "aim_vertical_fov", label: "Vertical FOV (0=derive)", type: "number", step: 0.1, min: 0, max: 179, advanced: true, visible: config.aim_mode === "angular" && (config.aim_game_profile === "custom" || config.aim_game_profile === "auto") },
+          { key: "aim_cs2_sensitivity", label: "CS2 sensitivity (0=use global)", type: "number", step: 0.05, min: 0, visible: config.aim_mode === "angular" && (config.aim_game_profile === "cs2" || config.aim_game_profile === "auto"), help: "In-game CS2 sensitivity. 0 falls back to Mouse sensitivity." },
+          { key: "aim_cs2_horizontal_fov", label: "CS2 Horizontal FOV", type: "number", step: 0.1, min: 1, max: 179, visible: config.aim_mode === "angular" && (config.aim_game_profile === "cs2" || config.aim_game_profile === "auto"), help: "106.26 for 16:9, 90.0 for 4:3 stretched." },
+          { key: "aim_cs2_aspect", label: "CS2 aspect mode", type: "select", options: [{ value: "auto", label: "Auto (monitor aspect)" }, { value: "4:3", label: "4:3 (stretched)" }, { value: "16:10", label: "16:10" }, { value: "16:9", label: "16:9" }], visible: config.aim_mode === "angular" && (config.aim_game_profile === "cs2" || config.aim_game_profile === "auto"), help: "Set 4:3 when playing 4:3 stretched on a 16:9 monitor." },
+          { key: "aim_cs2_vertical_fov", label: "CS2 Vertical FOV (0=derive)", type: "number", step: 0.1, min: 0, max: 179, advanced: true, visible: config.aim_mode === "angular" && (config.aim_game_profile === "cs2" || config.aim_game_profile === "auto") },
+          { key: "aim_cs2_vertical_scale", label: "CS2 Vertical counts scale", type: "number", step: 0.01, min: 0.05, max: 20, advanced: true, visible: config.aim_mode === "angular" && (config.aim_game_profile === "cs2" || config.aim_game_profile === "auto") },
+          { key: "aim_cs2_counts_scale", label: "CS2 Counts scale", type: "number", step: 0.01, min: 0.01, max: 100, advanced: true, visible: config.aim_mode === "angular" && (config.aim_game_profile === "cs2" || config.aim_game_profile === "auto") },
+          { key: "aim_ow2_sensitivity", label: "OW2 sensitivity (0=use global)", type: "number", step: 0.1, min: 0, visible: config.aim_mode === "angular" && (config.aim_game_profile === "ow2" || config.aim_game_profile === "auto"), help: "In-game Overwatch 2 sensitivity. 0 falls back to Mouse sensitivity." },
+          { key: "aim_ow2_horizontal_fov", label: "OW2 Horizontal FOV", type: "number", step: 0.1, min: 1, max: 179, visible: config.aim_mode === "angular" && (config.aim_game_profile === "ow2" || config.aim_game_profile === "auto"), help: "Default Overwatch 2 max FOV is 103.0." },
+          { key: "aim_ow2_vertical_fov", label: "OW2 Vertical FOV (0=derive)", type: "number", step: 0.1, min: 0, max: 179, advanced: true, visible: config.aim_mode === "angular" && (config.aim_game_profile === "ow2" || config.aim_game_profile === "auto") },
+          { key: "aim_ow2_vertical_scale", label: "OW2 Vertical counts scale", type: "number", step: 0.01, min: 0.05, max: 20, advanced: true, visible: config.aim_mode === "angular" && (config.aim_game_profile === "ow2" || config.aim_game_profile === "auto") },
+          { key: "aim_ow2_counts_scale", label: "OW2 Counts scale", type: "number", step: 0.01, min: 0.01, max: 100, advanced: true, visible: config.aim_mode === "angular" && (config.aim_game_profile === "ow2" || config.aim_game_profile === "auto") },
+          { key: "aim_vertical_scale", label: "Vertical counts scale", type: "number", step: 0.01, min: 0.05, max: 20, advanced: true, visible: config.aim_mode === "angular", help: "Compensates pitch/yaw sensitivity differences. Start with 1.0." },
+          { key: "aim_counts_scale", label: "Counts scale", type: "number", step: 0.01, min: 0.01, max: 100, advanced: true, visible: config.aim_mode === "angular", help: "Global multiplier for all mouse counts. Calibrate on a static target." },
+          { key: "aim_smoothing", label: "Aim smoothing", type: "number", step: 0.01, min: 0.01, max: 1, advanced: true, visible: config.aim_mode === "angular", help: "Fraction of the remaining error applied per frame. 1.0 is fastest and least damped." },
+          { key: "aim_deadzone_counts", label: "Dead zone (counts)", type: "number", step: 0.05, min: 0, max: 20, advanced: true, visible: config.aim_mode === "angular", help: "Angular error below this many mouse counts is ignored to avoid dithering." },
+          { key: "aim_deadzone_deg", label: "Dead zone (deg)", type: "number", step: 0.005, min: 0, max: 2, advanced: true, visible: config.aim_mode === "angular", help: "Angular micro-jitter deadzone in degrees (keeps high-counts/deg games steady)." },
+          { key: "aim_input_lag_ms", label: "Input lag estimate (ms)", type: "number", step: 1, min: 0, max: 40, advanced: true, visible: config.aim_mode === "angular", help: "Initial mouse-to-frame pipeline latency in ms (auto-calibrates on large flicks)." },
+          { key: "aim_max_counts_per_frame", label: "Max counts / frame", type: "number", step: 1, min: 0, max: 2000, advanced: true, visible: config.aim_mode === "angular", help: "0 disables the cap." },
+          { key: "aim_velocity_smoothing_ms", label: "Velocity smoothing (ms)", type: "number", step: 1, min: 0, max: 500, advanced: true, visible: config.aim_mode === "angular", help: "Time constant for target velocity filtering; higher is smoother but lags." },
+          { key: "aim_prediction_max_ms", label: "Max prediction (ms)", type: "number", step: 1, min: 0, max: 1000, advanced: true, visible: config.aim_mode === "angular" && !config.disable_prediction },
+          { key: "aim_prediction_max_offset_deg", label: "Max prediction offset (deg)", type: "number", step: 0.5, min: 0, max: 60, advanced: true, visible: config.aim_mode === "angular" && !config.disable_prediction },
+          { key: "aim_prediction_scale", label: "Prediction scale", type: "number", step: 0.05, min: 0, max: 3, advanced: true, visible: config.aim_mode === "angular" && !config.disable_prediction },
+          { key: "aim_compensate_self_motion", label: "Compensate self motion", type: "bool", advanced: true, visible: config.aim_mode === "angular", help: "Subtract our own applied rotation when estimating target velocity." },
+          { key: "aim_reset_gap_ms", label: "Reset gap (ms)", type: "number", step: 1, min: 1, max: 5000, advanced: true, visible: config.aim_mode === "angular", help: "Longer frame gaps reset velocity history." },
+          { key: "aim_max_target_speed", label: "Max target speed (deg/s)", type: "number", step: 10, min: 1, max: 5000, advanced: true, visible: config.aim_mode === "angular" },
+          { key: "aim_visibility_mode", label: "Occlusion handling", type: "select", options: [{ value: "off", label: "Off" }, { value: "soft", label: "Soft" }, { value: "drop", label: "Drop occluded" }], advanced: true, visible: config.aim_mode === "angular" },
+          { key: "aim_visibility_iou", label: "Occlusion coverage threshold", type: "number", step: 0.01, min: 0.05, max: 1, advanced: true, visible: config.aim_mode === "angular" && config.aim_visibility_mode !== "off" },
+          { key: "aim_tracker_required", label: "Require tracker ID", type: "bool", advanced: true, visible: config.aim_mode === "angular" },
+          { key: "aim_track_max_gap_ms", label: "Track max gap (ms)", type: "number", step: 1, min: 1, max: 1000, advanced: true, visible: config.aim_mode === "angular" },
+          { key: "aim_head_hold_ms", label: "Head dropout hold (ms)", type: "number", step: 10, min: 0, max: 500, advanced: true, visible: config.aim_mode === "angular", help: "Keep aiming at remembered head offset during brief 1-3 frame head dropouts." },
+          { key: "aim_lost_grace_ms", label: "Drop grace hold (ms)", type: "number", step: 5, min: 0, max: 300, advanced: true, help: "Keep lock and velocity memory across brief 1-2 frame detector dropouts." },
+          {
+            key: "aim_target_lock_mode",
+            label: "Multi-target lock mode",
+            type: "select",
+            options: [
+              { value: "sticky", label: "Sticky (anti-flicker + pull switch)" },
+              { value: "hard", label: "Hard lock until lost" },
+              { value: "nearest", label: "Nearest to crosshair" }
+            ],
+            help: "Controls whether aim stays locked on the current enemy or switches."
+          },
+          { key: "aim_switch_delay_ms", label: "Post-kill switch delay (ms)", type: "number", step: 10, min: 0, max: 1000, advanced: true, help: "Cooldown before acquiring a new enemy after the locked target disappears." },
+          { key: "aim_switch_max_radius", label: "Post-kill switch max radius", type: "number", step: 0.05, min: 0, max: 1, advanced: true, help: "Max normalized screen radius for auto-switching after a kill (0 disables)." },
+          {
+            key: "aim_bone_mode",
+            label: "Bone priority",
+            type: "select",
+            options: [
+              { value: "head_priority", label: "Head priority (fallback upper body)" },
+              { value: "head_only", label: "Head only (estimate head if hidden)" },
+              { value: "upper_body", label: "Upper body only (chest/neck)" }
+            ],
+            help: "Select between strict head locking, head-first with chest fallback, or upper body."
+          },
+          { key: "aim_head_y_offset", label: "Head Y offset (+down)", type: "number", step: 0.01, min: -0.5, max: 0.5, advanced: true, visible: config.aim_bone_mode !== "upper_body" && !config.disable_headshot, help: "Shifts aim slightly down into brow/nose inside the head box (e.g. 0.06)." },
+          { key: "aim_head_fallback_y_offset", label: "Head fallback Y offset (+up)", type: "number", step: 0.01, min: 0.0, max: 0.6, advanced: true, visible: config.aim_bone_mode === "head_only" && !config.disable_headshot, help: "Head height ratio above body centre when head box is absent in Head only mode." },
+          {
+            key: "aim_team_filter",
+            label: "Enemy / Ally visual filter",
+            type: "select",
+            options: [
+              { value: "auto", label: "Auto (OW2 outline / CS2 overhead)" },
+              { value: "off", label: "Off" },
+              { value: "ow2_enemy_red", label: "OW2 Enemy Red outline/bar" },
+              { value: "ow2_enemy_purple", label: "OW2 Enemy Purple outline/bar" },
+              { value: "ow2_enemy_yellow", label: "OW2 Enemy Yellow outline/bar" },
+              { value: "cs2_ally_overhead", label: "CS2 Filter Ally overhead tag" }
+            ],
+            help: "Pure-vision HSV filtering to reject friendly outlines or teammate overhead markers."
+          },
+          { key: "aim_filter_viewmodel", label: "Filter bottom weapon model", type: "bool", advanced: true, help: "Suppresses large headless boxes hugging the bottom corners (first-person gun)." },
+          { key: "aim_humanize", label: "Humanize trajectory", type: "bool", advanced: true, help: "Adds subtle reaction onset delay and mild organic curvature." },
+          { key: "aim_reaction_delay_ms", label: "Reaction delay (ms)", type: "number", step: 5, min: 0, max: 400, advanced: true, visible: !!config.aim_humanize, help: "Brief onset delay after switching targets when Humanize is enabled." },
+          { key: "aim_humanize_jitter", label: "Humanize curve scale", type: "number", step: 0.02, min: 0, max: 2, advanced: true, visible: !!config.aim_humanize, help: "Subtle lateral curvature during fast flicks (0.10-0.25 recommended)." },
           { key: "body_y_offset", label: "Body Y offset", type: "number", step: 0.01, min: -0.99, max: 0.99, help: "Vertical target shift. Start with small values." },
           { key: "hotkey_targeting", label: "Targeting keys", type: "multiselect", options: hotkeyOptions, help: "Hold one of these keys to activate targeting." },
           { key: "hotkey_exit", label: "Exit key", type: "select", options: hotkeyOptions },
           { key: "hotkey_pause", label: "Pause key", type: "select", options: hotkeyOptions },
           { key: "disable_prediction", label: "Disable prediction", type: "bool", help: "Turn off motion prediction for targets." },
-          { key: "prediction_interval", label: "Prediction interval", type: "number", step: 0.1, min: 0.1, max: 5, advanced: true, visible: !config.disable_prediction },
+          { key: "prediction_interval", label: "Prediction horizon (frames)", type: "number", step: 0.25, min: 0, max: 10, advanced: true, visible: !config.disable_prediction, help: "How many capture frames ahead to lead a moving target. 0 disables lead; 2 is a good default." },
           { key: "hideout_targets", label: "Hideout targets", type: "bool", advanced: true },
           { key: "disable_headshot", label: "Disable headshot", type: "bool", advanced: true },
           { key: "hotkey_reload_config", label: "Reload key", type: "select", options: hotkeyOptions, advanced: true }

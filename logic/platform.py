@@ -7,6 +7,25 @@ IS_WINDOWS = platform.system() == "Windows"
 IS_LINUX = platform.system() == "Linux"
 
 
+def ensure_windows_dpi_awareness():
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+        if hasattr(user32, "SetProcessDPIAware"):
+            user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+ensure_windows_dpi_awareness()
+
+
 class InputBackend:
     def __init__(self):
         self.mode = "none"
@@ -91,11 +110,15 @@ class InputBackend:
             return key_name in self._pressed
 
     def move_mouse(self, x, y):
+        x = int(x)
+        y = int(y)
+        if x == 0 and y == 0:
+            return True
         if self.mode == "win32":
-            self.win32api.mouse_event(self.win32con.MOUSEEVENTF_MOVE, int(x), int(y), 0, 0)
+            self.win32api.mouse_event(self.win32con.MOUSEEVENTF_MOVE, x, y, 0, 0)
             return True
         if self._mouse_controller is not None:
-            self._mouse_controller.move(int(x), int(y))
+            self._mouse_controller.move(x, y)
             return True
         return False
 

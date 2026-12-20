@@ -206,11 +206,11 @@ class Visuals(threading.Thread):
                 if cfg.show_overlay and cfg.overlay_show_target_prediction_line:
                     overlay.draw_line(capture.screen_x_center, capture.screen_y_center, int(draw_predicted_position_data[0]), int(draw_predicted_position_data[1]), 'green', 2)
             
-            # history points
+            # history points (already in detection-window pixel coordinates)
             if draw_history_point_data:
                 for x, y in draw_history_point_data:
                     if cfg.show_window:
-                        cv2.circle(self.image, (x + capture.screen_x_center, y + capture.screen_y_center), radius=1, color=(0, 0, 255), thickness=2)
+                        cv2.circle(self.image, (int(x), int(y)), radius=1, color=(0, 0, 255), thickness=2)
                     
             # debug window: resize
             if cfg.show_window:
@@ -286,6 +286,7 @@ class Visuals(threading.Thread):
             self.draw_speed_data = None
             self.draw_predicted_position_data = None
             self.draw_bScope_data = None
+            self.draw_history_point_data.clear()
         
     def destroy(self):
         cv2.destroyAllWindows()

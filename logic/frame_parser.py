@@ -1,190 +1,163 @@
-import torch
-import supervision as sv
+"""Convert detector output into target decisions and aim commands.
+
+Supports both Ultralytics ``Results`` and ``supervision.Detections``.  The
+selection, tracking and aim math are delegated to pure modules
+(:mod:`logic.target_selector`, :mod:`logic.tracking`, :mod:`logic.aim_engine`)
+so behaviour is identical for every inference backend.
+"""
+
+from __future__ import annotations
+
+import time
+
 import numpy as np
 
-from logic.hotkeys_watcher import hotkeys_watcher
 from logic.config_watcher import cfg
-from logic.capture import capture
-from logic.visual import visuals
-from logic.mouse import mouse
-from logic.shooting import shooting
-from logic.model_classes import HEAD_CLASS_ID, is_head_class
+from logic.model_classes import is_head_class
+from logic.pipeline import AimPipeline
+
 
 class Target:
-    def __init__(self, x, y, w, h, cls):
+    """Backward-compatible target description (pixel coordinates)."""
+
+    def __init__(self, x, y, w, h, cls, track_id=None, confidence=1.0):
         self.cls = int(cls)
-        self.x = x
-        self.y = y if is_head_class(self.cls) else (y - cfg.body_y_offset * h)
-        self.w = w
-        self.h = h
+        self.x = float(x)
+        self.y = float(y) if is_head_class(self.cls) else float(y) - cfg.body_y_offset * float(h)
+        self.w = float(w)
+        self.h = float(h)
+        self.track_id = track_id
+        self.confidence = float(confidence)
+
+
+def _boxes_to_arrays(boxes):
+    xyxy = boxes.xyxy
+    if hasattr(xyxy, "detach"):
+        xyxy = xyxy.detach().cpu().numpy()
+    cls = boxes.cls
+    if hasattr(cls, "detach"):
+        cls = cls.detach().cpu().numpy()
+    conf = getattr(boxes, "conf", None)
+    if conf is not None and hasattr(conf, "detach"):
+        conf = conf.detach().cpu().numpy()
+    return xyxy, cls, conf
+
 
 class FrameParser:
     def __init__(self):
-        self.arch = self.get_arch()
-        self._center = None
-        self._center_cache_key = None
+        self.pipeline = AimPipeline()
 
-    def parse(self, result):
-        if result is None:
-            self._handle_no_detections()
-            return
+    # ------------------------------------------------------------------ public
+    def parse(self, result, timestamp=None, image=None):
+        now = time.perf_counter() if timestamp is None else timestamp
+        boxes_xyxy = np.zeros((0, 4), dtype=np.float32)
+        classes = np.zeros((0,), dtype=np.int64)
+        confidences = np.zeros((0,), dtype=np.float32)
+        source = None
 
-        if isinstance(result, sv.Detections):
-            self._process_sv_detections(result)
-        else:
-            self._process_yolo_detections(result)
-
-    def _process_sv_detections(self, detections):
-        if len(detections) > 0:
-            if cfg.show_window or cfg.show_overlay:
-                visuals.draw_helpers(detections)
-            target = self.sort_targets(detections)
-            self._handle_target(target)
-        else:
-            self._handle_no_detections()
-
-    def _process_yolo_detections(self, results):
-        frames = (results,) if hasattr(results, "boxes") else results
-        processed = False
-
-        for frame in frames:
-            processed = True
-            boxes = getattr(frame, "boxes", None)
-            if boxes is not None and len(boxes) > 0:
-                target = self.sort_targets(frame)
-                self._handle_target(target)
-                self._visualize_frame(frame)
+        if result is not None:
+            if hasattr(result, "xyxy") and not hasattr(result, "boxes"):
+                boxes_xyxy = np.asarray(result.xyxy, dtype=np.float32).reshape(-1, 4)
+                cls = result.class_id if getattr(result, "class_id", None) is not None else np.zeros(len(boxes_xyxy), dtype=np.int64)
+                classes = np.asarray(cls, dtype=np.int64).reshape(-1)
+                conf = getattr(result, "confidence", None)
+                confidences = np.ones(len(boxes_xyxy), dtype=np.float32) if conf is None else np.asarray(conf, dtype=np.float32).reshape(-1)
+                source = result
             else:
-                self._handle_no_detections()
+                frame = result
+                if not hasattr(frame, "boxes"):
+                    frame = next(iter(result), None)
+                if frame is not None and getattr(frame, "boxes", None) is not None:
+                    boxes_xyxy, classes, confidences = _boxes_to_arrays(frame.boxes)
+                    boxes_xyxy = np.asarray(boxes_xyxy, dtype=np.float32).reshape(-1, 4)
+                    classes = np.asarray(classes, dtype=np.int64).reshape(-1)
+                    if confidences is None:
+                        confidences = np.ones(len(boxes_xyxy), dtype=np.float32)
+                    else:
+                        confidences = np.asarray(confidences, dtype=np.float32).reshape(-1)
+                    source = frame
 
-        if not processed:
-            self._handle_no_detections()
+        return self.process_arrays(boxes_xyxy, classes, confidences, now, source, image=image)
 
-    def _handle_target(self, target):
-        if target:
-            if hotkeys_watcher.clss is None:
-                hotkeys_watcher.active_classes()
+    def process_arrays(self, boxes_xyxy, classes, confidences, now, source=None, image=None):
+        from logic.hotkeys_watcher import hotkeys_watcher
+        from logic.mouse import mouse
+        from logic.visual import visuals
+        from logic.shooting import shooting
 
-            if target.cls in hotkeys_watcher.clss:
-                mouse.process_data((target.x, target.y, target.w, target.h, target.cls))
+        mouse.poll_game_profile()
+        aim_active = mouse.is_aim_active()
+        result = self.pipeline.process_detections(
+            boxes_xyxy,
+            classes,
+            confidences,
+            now,
+            cfg,
+            center_x=mouse.center_x,
+            center_y=mouse.center_y,
+            capture_w=mouse.controller.params.capture_width,
+            capture_h=mouse.controller.params.capture_height,
+            aim_active=aim_active,
+            image_bgr=image,
+            detected_game=mouse.detected_game,
+        )
 
-    def _visualize_frame(self, frame):
-        if cfg.show_window or cfg.show_overlay:
-            if cfg.show_boxes or cfg.overlay_show_boxes:
-                visuals.draw_helpers(frame.boxes)
-
-            if cfg.show_window and cfg.show_detection_speed:
-                visuals.draw_speed(frame.speed['preprocess'], frame.speed['inference'], frame.speed['postprocess'])
-
-    def _handle_no_detections(self):
-        if cfg.show_window or cfg.show_overlay:
-            visuals.clear()
-        if cfg.auto_shoot or cfg.triggerbot:
-            shooting.shoot(False, False)
-
-    def sort_targets(self, frame):
-        if isinstance(frame, sv.Detections):
-            boxes_array, classes_tensor = self._convert_sv_to_tensor(frame)
+        active = set(hotkeys_watcher.clss or [])
+        target = result.target
+        if target is not None and target.cls in active:
+            if cfg.show_window or cfg.show_overlay:
+                self._draw_boxes(visuals, result)
+            if cfg.show_window and cfg.show_detection_speed and source is not None and hasattr(source, "speed"):
+                speed = source.speed
+                visuals.draw_speed(speed.get("preprocess", 0.0), speed.get("inference", 0.0), speed.get("postprocess", 0.0))
+            mouse.process_data({
+                "x": target.x,
+                "y": target.y,
+                "box_x": target.box_x if target.box_x is not None else target.x,
+                "box_y": target.box_y if target.box_y is not None else target.y,
+                "w": target.w,
+                "h": target.h,
+                "cls": target.cls,
+                "track_id": target.track_id,
+                "aim_part": target.aim_part,
+                "timestamp": now,
+            })
         else:
-            if frame.boxes is None or len(frame.boxes) == 0:
-                return None
-            boxes_array = self._to_tensor(frame.boxes.xywh, dtype=torch.float32)
-            classes_tensor = self._to_tensor(frame.boxes.cls, dtype=torch.long)
+            if cfg.show_window or cfg.show_overlay:
+                visuals.clear()
+                self._draw_boxes(visuals, result)
+            grace_ms = float(getattr(cfg, "aim_lost_grace_ms", 80.0)) if aim_active else 0.0
+            mouse.notify_no_target(now, grace_ms=grace_ms)
+            if cfg.auto_shoot or cfg.triggerbot:
+                shooting.submit(False, False)
+        return target
 
-        if not classes_tensor.numel():
-            return None
-
-        return self._find_nearest_target(boxes_array, classes_tensor)
-
-    def _convert_sv_to_tensor(self, frame):
-        xyxy = np.asarray(frame.xyxy, dtype=np.float32)
-        xywh = np.empty((xyxy.shape[0], 4), dtype=np.float32)
-        xywh[:, 0] = (xyxy[:, 0] + xyxy[:, 2]) / 2
-        xywh[:, 1] = (xyxy[:, 1] + xyxy[:, 3]) / 2
-        xywh[:, 2] = xyxy[:, 2] - xyxy[:, 0]
-        xywh[:, 3] = xyxy[:, 3] - xyxy[:, 1]
-
-        boxes_tensor = torch.as_tensor(xywh, dtype=torch.float32, device=self.arch)
-        class_ids = frame.class_id if frame.class_id is not None else np.zeros(xyxy.shape[0], dtype=np.int64)
-        classes_tensor = torch.as_tensor(class_ids, dtype=torch.long, device=self.arch)
-        return boxes_tensor, classes_tensor
-
-    def _to_tensor(self, value, dtype):
-        if hasattr(value, "to"):
-            return value.to(device=self.arch, dtype=dtype)
-        return torch.as_tensor(value, dtype=dtype, device=self.arch)
-
-    def _find_nearest_target(self, boxes_array, classes_tensor):
-        center = self._get_center(boxes_array.device)
-        distances_sq = torch.sum((boxes_array[:, :2] - center) ** 2, dim=1)
-        candidate_idxs = self._get_active_candidate_idxs(classes_tensor)
-
-        if candidate_idxs.numel() == 0:
-            return None
-
-        head_candidate_mask = classes_tensor[candidate_idxs] == HEAD_CLASS_ID
-
-        if cfg.disable_headshot:
-            non_head_candidate_idxs = candidate_idxs[~head_candidate_mask]
-
-            if non_head_candidate_idxs.numel() == 0:
-                return None
-
-            size_factor = (boxes_array[:, 2] * boxes_array[:, 3]).clamp_min(1.0)
-            distances_sq = distances_sq / size_factor
-            candidate_idxs = non_head_candidate_idxs
-            nearest_idx = candidate_idxs[torch.argmin(distances_sq[candidate_idxs])].item()
-        else:
-            if head_candidate_mask.any():
-                candidate_idxs = candidate_idxs[head_candidate_mask]
-            nearest_idx = candidate_idxs[torch.argmin(distances_sq[candidate_idxs])].item()
-
-        target_data = boxes_array[nearest_idx, :4].cpu().numpy()
-        target_class = int(classes_tensor[nearest_idx].item())
-
-        return Target(*target_data, target_class)
-
-    def _get_active_candidate_idxs(self, classes_tensor):
-        if hotkeys_watcher.clss is None:
-            hotkeys_watcher.active_classes()
-
-        active_class_ids = hotkeys_watcher.clss or []
-        if not active_class_ids:
-            return torch.empty(0, dtype=torch.long, device=classes_tensor.device)
-
-        active_mask = torch.zeros_like(classes_tensor, dtype=torch.bool)
-        for class_id in active_class_ids:
-            active_mask |= classes_tensor == int(class_id)
-
-        return torch.nonzero(active_mask, as_tuple=False).flatten()
-
-    def _get_center(self, device):
-        key = (capture.screen_x_center, capture.screen_y_center, str(device))
-        if self._center is None or self._center_cache_key != key:
-            self._center = torch.tensor(
-                [capture.screen_x_center, capture.screen_y_center],
-                dtype=torch.float32,
-                device=device
-            )
-            self._center_cache_key = key
-        return self._center
+    def _draw_boxes(self, visuals, result):
+        if not (cfg.show_boxes or cfg.overlay_show_boxes):
+            return
+        try:
+            from types import SimpleNamespace
+            visuals.draw_helpers(SimpleNamespace(
+                xyxy=result.boxes_xyxy,
+                class_id=result.classes,
+                confidence=result.confidences,
+            ))
+        except Exception:
+            pass
 
     def update_settings(self):
-        self.arch = self.get_arch()
-        self._center = None
-        self._center_cache_key = None
+        from logic.mouse import mouse
+        from logic.pipeline import selector_config_from_cfg
 
-    def get_arch(self):
-        if cfg.AI_enable_AMD:
-            return f'hip:{cfg.AI_device}'
-        ai_device = str(cfg.AI_device).lower()
-        if 'cpu' in ai_device:
-            return 'cpu'
-        if ai_device == 'cuda':
-            return 'cuda'
-        if ai_device.startswith('cuda:'):
-            return cfg.AI_device
-        else:
-            return f'cuda:{cfg.AI_device}'
+        self.pipeline.selector.update_config(
+            selector_config_from_cfg(
+                cfg,
+                mouse.center_x,
+                mouse.center_y,
+                mouse.controller.params.capture_width,
+                mouse.controller.params.capture_height,
+            )
+        )
+
 
 frameParser = FrameParser()

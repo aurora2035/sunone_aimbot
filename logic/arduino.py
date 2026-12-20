@@ -1,4 +1,5 @@
 import os
+from itertools import zip_longest
 import psutil
 import serial, serial.tools.list_ports
 
@@ -21,13 +22,18 @@ class ArduinoMouse:
         
         try:
             self.serial_port.open()
-            logger.info(f'[Arduino] Connected! Port: {self.serial_port.port}')
+            logger.info(f'[Arduino] Connected! Port: {self.serial_port.port} baud={self.serial_port.baudrate}')
+            if int(self.serial_port.baudrate) < 57600:
+                logger.warning(
+                    f'[Arduino] Serial baudrate {self.serial_port.baudrate} is low; 115200 is recommended '
+                    'to avoid micro-stutters on high-frequency aim updates.'
+                )
         except Exception as e:
-            logger.error(f'[Arduino] Not Connected...\n{e}')
+            logger.error(f'[Arduino] Not Connected on {self.serial_port.port}...\n{e}')
             self.checks()
 
         if not self.serial_port.is_open:
-            exit()
+            raise RuntimeError(f'[Arduino] Failed to open serial port {self.serial_port.port!r}.')
                     
     def click(self):
         self._send_command('c')
@@ -45,7 +51,7 @@ class ArduinoMouse:
         else:
             x_parts = self._split_value(x)
             y_parts = self._split_value(y)
-            for x_part, y_part in zip(x_parts, y_parts):
+            for x_part, y_part in zip_longest(x_parts, y_parts, fillvalue=0):
                 data = f'm{x_part},{y_part}\n'.encode()
                 self.serial_port.write(data)
         
