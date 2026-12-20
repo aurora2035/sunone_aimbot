@@ -27,6 +27,7 @@ Before you get started, make sure you have the following prerequisites installed
 - [Questions](https://github.com/SunOner/sunone_aimbot_docs/blob/main/questions/questions.md)
 - [Arduino setup](https://github.com/SunOner/HID_Arduino)
 - [Arduino Logitech G-series](https://github.com/SunOner/usb-host-shield-mouse_for_ai_aimbot)
+- [MAKCU (ESP32-S3 x2) + Logitech G502 Wireless Setup Guide](docs/MAKCU_G502_SETUP.md)
 - [Discord server](https://discord.gg/sunone)
 - [AI Models docs](https://github.com/SunOner/sunone_aimbot_docs/blob/main/ai_models/ai_models.md)
 

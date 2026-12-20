@@ -56,6 +56,9 @@
 5. **驱动降级显式告警与行为拟人化（`logic/ghub.py` / `logic/arduino.py` / `logic/aim_engine.py`）**：
    - `ghub_mouse.dll` 初始化失败时不再静默退化为易检测的 `SendInput`，而是输出明确警告；`ArduinoMouse` 移除 `exit()` 并增加低波特率（`< 57600`）卡顿告警。
    - 新增可选 `aim_humanize` / `aim_reaction_delay_ms` / `aim_humanize_jitter`（默认关闭，开启后添加起手反应延迟并在大角度甩枪阶段注入随接近衰减的微弧度扰动）。
+6. **MAKCU (ESP32-S3 x2) 硬件驱动与罗技 G502 无线接入支持（`logic/makcu.py`）**：
+   - 新增线程安全的 `MakcuMouse` 串口驱动：支持基于 `VID_1A86&PID_55D3`（CH343）的自动端口扫描与 `km.version()` 握手验证（跳过蓝牙串口），自动在 `4,000,000` / `115,200` 波特率间协商并兼容 V4 文本 `km.baud(4000000)` 与 V1–V3 二进制 `0xDE 0xAD 0x05 0x00 0xA5 ...` 升频，支持 16-bit 大位移 `km.move(dx,dy)` / 8-bit 兼容分段、`km.left(1/0)` 硬件点击、RX 缓冲区溢出清理、断线不退回 `SendInput` 并触发视角回滚、按冷启动/断线冷却自动重连，以及 `python -m logic.makcu` 一键联机自检 CLI。
+   - 已接通 `logic/config_schema.py`、`logic/config_watcher.py`、`logic/mouse.py`、`logic/shooting.py`、`logic/checks.py`、`helper_api.py`（新增 `GET /api/makcu/ports`）、`helper_ui/src/App.jsx`、`config.ini` 与完整中文指南 [docs/MAKCU_G502_SETUP.md](docs/MAKCU_G502_SETUP.md)。
 
 ---
 
@@ -63,7 +66,7 @@
 
 使用本机 Python 3.12（`C:\Users\aurora\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`，含 NumPy）：
 
-- `python -m unittest discover -s tests -v` → **24 项自动化测试全部通过**（覆盖 CS2/OW2 物理等效性、4:3 拉伸投影、0–18ms 延迟闭环收敛、ADAD 跟踪、未开瞄状态防风up、限幅防积分饱和、回滚、10% 掉帧宽限防清除对比、多目标 `sticky/hard`/击杀后冷却与半径防护、OW2 蓝衣红边 vs 蓝队友纯 NumPy 分辨、CS2 头顶标记与天空防误杀、持枪模型过滤、`head_only`/`upper_body` 与 `bScope` 对齐、拟人化曲线及 UI/Schema 一致性）。
+- `python -m unittest discover -s tests -v` → **28 项自动化测试全部通过**（覆盖上述闭环控制、多目标策略、纯视觉敌我与骨位对齐，以及 MAKCU CH343 端口筛选、V4/旧版固件波特率升频协商、16-bit/8-bit 位移封包、点击状态、热拔插断线不退回 `SendInput` 回滚及 Helper UI Schema 对齐）。
 - `python -m compileall -q logic run.py helper_api.py tests` → **通过**。
 - **尚未在本机执行**（因当前环境 Python 未安装 torch/ultralytics/cv2/mss/fastapi 等包，且未启动游戏）：`run_ai.bat` / `run_helper.bat` 首次建 `.venv` 并安装 CUDA PyTorch、实机 YOLO 推理与 CS2/OW2 游戏内实测、React UI `npm run build`。
 

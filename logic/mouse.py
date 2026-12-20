@@ -24,8 +24,10 @@ class MouseThread:
     def __init__(self):
         self.ghub = None
         self.rzr = None
+        self.makcu = None
         self._warned_input_unavailable = False
         self._warned_ghub_fallback = False
+        self._warned_makcu_unavailable = False
         self._monitor_size = (0, 0)
         self._capture_size = (0, 0)
         self._detected_game = detect_foreground_game()
@@ -126,6 +128,18 @@ class MouseThread:
             self.rzr = RZCONTROL(dll_path)
             if not self.rzr.init():
                 logger.error("Failed to initialize rzctl")
+
+        if getattr(cfg, "makcu_move", False):
+            from logic.makcu import get_makcu
+            self.makcu = get_makcu(cfg, connect=True)
+            if not self.makcu.is_connected and not self._warned_makcu_unavailable:
+                logger.warning(
+                    "[Mouse] makcu_move=True but MAKCU serial connection failed; "
+                    "mouse movement will stay paused (no unsafe SendInput fallback)."
+                )
+                self._warned_makcu_unavailable = True
+            elif self.makcu.is_connected:
+                self._warned_makcu_unavailable = False
 
     def update_settings(self):
         self.refresh_monitor_size()
@@ -251,13 +265,29 @@ class MouseThread:
             return True
 
         if shooting_state or cfg.mouse_auto_aim:
-            if not cfg.mouse_ghub and not cfg.arduino_move and not cfg.mouse_rzr:
+            use_makcu = bool(getattr(cfg, "makcu_move", False))
+            if not cfg.mouse_ghub and not cfg.arduino_move and not cfg.mouse_rzr and not use_makcu:
                 if not input_backend.move_mouse(move_x, move_y):
                     if not self._warned_input_unavailable:
                         logger.warning("[Mouse] Native mouse movement backend is unavailable on this platform.")
                         self._warned_input_unavailable = True
                     return False
                 return True
+            if use_makcu:
+                if self.makcu is None:
+                    from logic.makcu import get_makcu
+                    self.makcu = get_makcu(cfg, connect=True)
+                try:
+                    ok = bool(self.makcu.move(move_x, move_y))
+                except Exception as exc:  # pragma: no cover - hardware specific
+                    logger.error("[Mouse] MAKCU move exception: %s", exc)
+                    ok = False
+                if not ok and not self._warned_makcu_unavailable:
+                    logger.warning("[Mouse] MAKCU move failed; verify USB2 COM cable & port.")
+                    self._warned_makcu_unavailable = True
+                elif ok:
+                    self._warned_makcu_unavailable = False
+                return ok
             if cfg.mouse_ghub:
                 return self._send_ghub_split(move_x, move_y)
             if cfg.arduino_move:

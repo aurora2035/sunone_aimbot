@@ -18,6 +18,16 @@ from logic.aim_profile import build_parameters, effective_values
 from logic.config_schema import OPTION_SPECS, cast_value
 from logic.config_watcher import Config
 from logic.game_profiles import match_game_from_window, profile_overrides, resolve_profile, resolve_team_filter
+from logic.makcu import (
+    CH343_PID,
+    CH343_VID,
+    MAKCU_DEFAULT_BAUD,
+    MAKCU_FALLBACK_BAUD,
+    MAKCU_LEGACY_4M_FRAME,
+    MakcuConfig,
+    MakcuMouse,
+    list_candidate_ports,
+)
 from logic.pipeline import AimPipeline
 from logic.target_selector import Candidate, SelectorConfig, TargetSelector
 from logic.team_filter import classify_ow2_box, filter_ally_and_viewmodel_indices
@@ -666,6 +676,226 @@ class TestHumanizeAndMouseIntegration(unittest.TestCase):
             finally:
                 cfg.auto_shoot = orig_auto_shoot
                 cfg.bScope_multiplier = orig_bscope_mult
+        finally:
+            sys.modules.pop("logic.mouse", None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+
+class _FakeSerial:
+    """In-memory mock pyserial stream modeling MAKCU V4 and V1-V3 firmware."""
+
+    def __init__(self, port, baudrate, mode="v4_4m", **_kwargs):
+        self.port = port
+        self.baudrate = int(baudrate)
+        self.mode = mode  # "v4_4m" | "v4_115200" | "legacy_115200" | "quiet" | "broken"
+        self.device_baud = MAKCU_DEFAULT_BAUD if mode == "v4_4m" else MAKCU_FALLBACK_BAUD
+        self.is_open = True
+        self.timeout = 0
+        self._rx = bytearray()
+        self.sent: list[tuple[int, bytes]] = []
+        self.fail_on_move = False
+
+    @property
+    def in_waiting(self) -> int:
+        return len(self._rx)
+
+    def read(self, n: int = 1) -> bytes:
+        out = bytes(self._rx[:n])
+        del self._rx[:n]
+        return out
+
+    def reset_input_buffer(self) -> None:
+        self._rx.clear()
+
+    def flush(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self.is_open = False
+
+    def write(self, data: bytes) -> int:
+        if self.fail_on_move and data.startswith(b"km.move"):
+            raise OSError("Simulated USB disconnect")
+        self.sent.append((self.baudrate, bytes(data)))
+        if self.mode == "quiet":
+            return len(data)
+
+        if self.baudrate != self.device_baud:
+            return len(data)
+
+        if data == MAKCU_LEGACY_4M_FRAME and self.mode == "legacy_115200":
+            self.device_baud = MAKCU_DEFAULT_BAUD
+            return len(data)
+
+        text = data.decode("ascii", errors="ignore").strip()
+        if text == "km.version()":
+            self._rx.extend(b"km.MAKCU\r\n>>> ")
+        elif text == "km.baud(4000000)" and self.mode in {"v4_4m", "v4_115200"}:
+            self.device_baud = MAKCU_DEFAULT_BAUD
+            self._rx.extend(b">>> ")
+        elif text == "km.baud(115200)" and self.mode in {"v4_4m", "v4_115200"}:
+            self.device_baud = MAKCU_FALLBACK_BAUD
+            self._rx.extend(b">>> ")
+        elif text.startswith("km."):
+            self._rx.extend(b">>> ")
+        return len(data)
+
+
+class TestMakcuDriverAndIntegration(unittest.TestCase):
+    def test_port_scoring_prefers_ch343_and_ignores_bluetooth(self):
+        ports = [
+            SimpleNamespace(device="COM1", description="Standard Serial over Bluetooth link", hwid="BTHENUM", vid=None, pid=None),
+            SimpleNamespace(device="COM4", description="USB-SERIAL CH340", hwid="USB\\VID_1A86&PID_7523", vid=0x1A86, pid=0x7523),
+            SimpleNamespace(device="COM7", description="USB-Enhanced-SERIAL CH343", hwid="USB\\VID_1A86&PID_55D3", vid=CH343_VID, pid=CH343_PID),
+        ]
+        ranked = list_candidate_ports(lambda: ports)
+        self.assertEqual([info.device for _, info in ranked], ["COM7", "COM4"])
+
+    def test_baud_negotiation_v4_115200_upgrade_and_legacy_binary_frame(self):
+        # 1. Native V4 running at 4,000,000 bps connects immediately.
+        ports = [SimpleNamespace(device="COM5", description="CH343", hwid="VID_1A86&PID_55D3", vid=CH343_VID, pid=CH343_PID)]
+        dev_v4 = MakcuMouse(
+            MakcuConfig(port="auto", baudrate=MAKCU_DEFAULT_BAUD),
+            serial_factory=lambda **kw: _FakeSerial(mode="v4_4m", **kw),
+            port_lister=lambda: ports,
+            auto_connect=True,
+        )
+        self.assertTrue(dev_v4.is_connected)
+        self.assertEqual(dev_v4.connected_port, "COM5")
+        self.assertEqual(dev_v4.active_baudrate, MAKCU_DEFAULT_BAUD)
+        self.assertIn("MAKCU", dev_v4.firmware_version)
+
+        # 2. V4 starting at 115200 gets probed at 115200 and upgraded cleanly via km.baud(4000000).
+        dev_up = MakcuMouse(
+            MakcuConfig(port="COM5", baudrate=MAKCU_DEFAULT_BAUD, auto_baud=True),
+            serial_factory=lambda **kw: _FakeSerial(mode="v4_115200", **kw),
+            auto_connect=True,
+        )
+        self.assertTrue(dev_up.is_connected)
+        self.assertEqual(dev_up.active_baudrate, MAKCU_DEFAULT_BAUD)
+
+        # 3. Legacy V1-V3 firmware ignoring km.baud() switches to 4M via 0xDE 0xAD binary frame.
+        dev_leg = MakcuMouse(
+            MakcuConfig(port="COM5", baudrate=MAKCU_DEFAULT_BAUD, auto_baud=True),
+            serial_factory=lambda **kw: _FakeSerial(mode="legacy_115200", **kw),
+            auto_connect=True,
+        )
+        self.assertTrue(dev_leg.is_connected)
+        self.assertEqual(dev_leg.active_baudrate, MAKCU_DEFAULT_BAUD)
+        self.assertTrue(any(payload == MAKCU_LEGACY_4M_FRAME for _, payload in dev_leg._serial.sent))
+
+    def test_commands_bit16_vs_8bit_split_and_disconnect_safety(self):
+        fake_holder: list[_FakeSerial] = []
+
+        def make_serial(**kw):
+            s = _FakeSerial(mode="v4_4m", **kw)
+            fake_holder.append(s)
+            return s
+
+        dev = MakcuMouse(
+            MakcuConfig(port="COM3", baudrate=MAKCU_DEFAULT_BAUD, bit16_move=True),
+            serial_factory=make_serial,
+            auto_connect=True,
+        )
+        fake = fake_holder[-1]
+        fake.sent.clear()
+
+        self.assertTrue(dev.move(0, 0))
+        self.assertEqual(fake.sent, [])
+
+        self.assertTrue(dev.move(280, -190))
+        self.assertTrue(dev.press("left"))
+        self.assertTrue(dev.release("left"))
+        self.assertEqual(
+            [p for _, p in fake.sent],
+            [b"km.move(280,-190)\r\n", b"km.left(1)\r\n", b"km.left(0)\r\n"],
+        )
+
+        # Legacy 8-bit chunking splits deltas > 127 cleanly.
+        dev.update_config(MakcuConfig(port="COM3", baudrate=MAKCU_DEFAULT_BAUD, bit16_move=False))
+        dev.connect(force=True)
+        fake = fake_holder[-1]
+        fake.sent.clear()
+        self.assertTrue(dev.move(300, -10))
+        self.assertEqual(
+            [p for _, p in fake.sent],
+            [b"km.move(127,-10)\r\n", b"km.move(127,0)\r\n", b"km.move(46,0)\r\n"],
+        )
+
+        # Simulated disconnect fails safely instead of raising unhandled error.
+        fake.fail_on_move = True
+        self.assertFalse(dev.move(10, 5))
+        self.assertFalse(dev.is_connected)
+
+    def test_mouse_thread_routes_makcu_and_never_falls_back_to_sendinput(self):
+        saved = {k: sys.modules.get(k) for k in ("logic.visual", "logic.shooting", "logic.platform", "logic.ghub")}
+        try:
+            fallback_moves: list[tuple[int, int]] = []
+            fake_visual_mod = ModuleType("logic.visual")
+            fake_visual_mod.visuals = SimpleNamespace(
+                draw_target_line=lambda *a, **k: None,
+                draw_predicted_position=lambda *a, **k: None,
+                draw_history_point_add_point=lambda *a, **k: None,
+                draw_bScope=lambda *a, **k: None,
+            )
+            fake_shooting_mod = ModuleType("logic.shooting")
+            fake_shooting_mod.shooting = SimpleNamespace(submit=lambda *a, **k: None)
+            fake_platform_mod = ModuleType("logic.platform")
+            fake_platform_mod.input_backend = SimpleNamespace(
+                move_mouse=lambda dx, dy: fallback_moves.append((dx, dy)) or True,
+                is_pressed=lambda *a, **k: False,
+            )
+            sys.modules["logic.visual"] = fake_visual_mod
+            sys.modules["logic.shooting"] = fake_shooting_mod
+            sys.modules["logic.platform"] = fake_platform_mod
+            sys.modules.pop("logic.mouse", None)
+
+            import logic.mouse as mouse_mod
+            from logic.config_watcher import cfg
+
+            m = mouse_mod.MouseThread()
+            m.get_shooting_key_state = lambda: True
+
+            fake_ser = _FakeSerial(port="COM6", baudrate=MAKCU_DEFAULT_BAUD, mode="v4_4m")
+            fake_dev = MakcuMouse(
+                MakcuConfig(port="COM6", baudrate=MAKCU_DEFAULT_BAUD, reconnect=False),
+                serial_factory=lambda **kw: fake_ser,
+                auto_connect=True,
+            )
+            fake_ser.sent.clear()
+
+            orig_flags = (cfg.makcu_move, cfg.mouse_ghub, cfg.arduino_move, cfg.mouse_rzr)
+            cfg.makcu_move = True
+            cfg.mouse_ghub = False
+            cfg.arduino_move = False
+            cfg.mouse_rzr = False
+            m.makcu = fake_dev
+            try:
+                out = m.process_data({
+                    "x": 210.0, "y": 160.0, "box_x": 210.0, "box_y": 160.0,
+                    "w": 40.0, "h": 60.0, "cls": 0, "track_id": 1, "timestamp": 20.0,
+                })
+                self.assertGreater(out.move_x, 0)
+                self.assertEqual(fallback_moves, [])
+                self.assertTrue(any(p.startswith(b"km.move(") for _, p in fake_ser.sent))
+
+                # If MAKCU disconnects mid-match, MouseThread MUST NOT fall back to Win32 SendInput
+                # and must rollback camera angle.
+                fake_ser.fail_on_move = True
+                prev_cam_x = m.controller.camera_angle_x
+                out2 = m.process_data({
+                    "x": 220.0, "y": 160.0, "box_x": 220.0, "box_y": 160.0,
+                    "w": 40.0, "h": 60.0, "cls": 0, "track_id": 1, "timestamp": 20.016,
+                })
+                self.assertGreater(out2.move_x, 0)
+                self.assertEqual(fallback_moves, [])
+                self.assertAlmostEqual(m.controller.camera_angle_x, prev_cam_x, places=6)
+            finally:
+                cfg.makcu_move, cfg.mouse_ghub, cfg.arduino_move, cfg.mouse_rzr = orig_flags
         finally:
             sys.modules.pop("logic.mouse", None)
             for k, v in saved.items():

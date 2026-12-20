@@ -1153,6 +1153,23 @@ def api_meta(force: bool = False) -> dict[str, Any]:
     return _system_meta(force=force)
 
 
+@app.get("/api/makcu/ports")
+def api_makcu_ports() -> dict[str, Any]:
+    from logic.makcu import list_candidate_ports
+
+    ports = []
+    for score, info in list_candidate_ports():
+        ports.append(
+            {
+                "device": getattr(info, "device", ""),
+                "description": getattr(info, "description", ""),
+                "hwid": getattr(info, "hwid", ""),
+                "score": score,
+            }
+        )
+    return {"ok": True, "ports": ports}
+
+
 @app.get("/api/config")
 def api_get_config() -> dict[str, Any]:
     return {"ok": True, "config": _snapshot_config(), "version": _config_file_version()}

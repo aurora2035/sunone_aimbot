@@ -728,10 +728,10 @@ function App() {
       },
       {
         id: "mouse",
-        title: "Mouse / Shooting / Arduino",
-        description: "Sensitivity, FOV, trigger behavior and optional Arduino control.",
+        title: "Mouse / Shooting / MAKCU / Arduino",
+        description: "Sensitivity, FOV, trigger behavior, MAKCU dual-MCU HID passthrough and optional Arduino control.",
         fields: [
-          { key: "mouse_dpi", label: "Mouse DPI", type: "number", step: 100, min: 100, help: "Use your real mouse DPI value." },
+          { key: "mouse_dpi", label: "Mouse DPI", type: "number", step: 100, min: 100, help: "Use your real mouse DPI value (e.g. G502 onboard DPI)." },
           { key: "mouse_sensitivity", label: "Mouse sensitivity", type: "number", step: 0.1, min: 0.1, help: "In-game sensitivity multiplier." },
           { key: "mouse_fov_width", label: "Mouse FOV width", type: "number", step: 1 },
           { key: "mouse_fov_height", label: "Mouse FOV height", type: "number", step: 1 },
@@ -741,6 +741,15 @@ function App() {
           { key: "mouse_max_speed_multiplier", label: "Max speed multiplier", type: "number", step: 0.01, advanced: true },
           { key: "mouse_ghub", label: "Mouse GHUB", type: "bool", advanced: true },
           { key: "mouse_rzr", label: "Mouse Razer", type: "bool", advanced: true },
+          { key: "makcu_move", label: "MAKCU move", type: "bool", help: "Route relative movement through MAKCU dual ESP32-S3 HID passthrough." },
+          { key: "makcu_shoot", label: "MAKCU shoot", type: "bool", help: "Route auto-shoot / triggerbot clicks through MAKCU hardware." },
+          { key: "makcu_port", label: "MAKCU port", type: "text", advanced: true, visible: config.makcu_move || config.makcu_shoot, help: "Leave 'auto' for CH343 VID 1A86:55D3 detection, or set COM1-COM9." },
+          { key: "makcu_baudrate", label: "MAKCU baudrate", type: "select", options: ["4000000", "115200"], advanced: true, visible: config.makcu_move || config.makcu_shoot, help: "V4 default is 4000000 bps (4M); 115200 for legacy fallback." },
+          { key: "makcu_auto_baud", label: "MAKCU auto negotiate baud", type: "bool", advanced: true, visible: config.makcu_move || config.makcu_shoot, help: "Automatically probe 4M / 115200 and switch V1-V4 firmware to 4M." },
+          { key: "makcu_16_bit_mouse", label: "MAKCU 16-bit delta", type: "bool", advanced: true, visible: config.makcu_move || config.makcu_shoot, help: "Send signed 16-bit deltas in one km.move() command." },
+          { key: "makcu_human_curve", label: "MAKCU firmware curve", type: "bool", advanced: true, visible: config.makcu_move, help: "Use firmware step interpolation on big jumps (keep off if AimController handles smoothing)." },
+          { key: "makcu_line_ending", label: "MAKCU line ending", type: "select", options: ["auto", "crlf", "cr", "lf"], advanced: true, visible: config.makcu_move || config.makcu_shoot },
+          { key: "makcu_reconnect", label: "MAKCU auto reconnect", type: "bool", advanced: true, visible: config.makcu_move || config.makcu_shoot },
           { key: "auto_shoot", label: "Auto shoot", type: "bool", advanced: true },
           { key: "triggerbot", label: "Triggerbot", type: "bool", advanced: true },
           { key: "force_click", label: "Force click", type: "bool", advanced: true },
@@ -960,7 +969,9 @@ function App() {
     const githubAimbotVersion = status.aimbot_versions?.online?.app_version || "0";
     const installedAimbotMissing = isMissingVersion(installedAimbotVersion);
     const githubAimbotMissing = isMissingVersion(githubAimbotVersion);
-    const selectedMouseMethods = [config.arduino_move, config.mouse_ghub, config.mouse_rzr].filter(Boolean).length;
+    const selectedMouseMethods = [config.arduino_move, config.mouse_ghub, config.mouse_rzr, config.makcu_move].filter(Boolean).length;
+    const usesHwMove = !!(config.arduino_move || config.makcu_move);
+    const usesHwShoot = !!(config.arduino_shoot || config.makcu_shoot);
     const aiDevice = String(config.ai_device || "").trim().toLowerCase();
     const usesCudaDevice = aiDevice !== "cpu" && !config.ai_enable_amd;
 
@@ -1008,17 +1019,17 @@ function App() {
     if (Number(config.ai_conf) <= 0.1) {
       warnings.push({ text: "A small value of `AI_conf` can lead to a large number of false positives." });
     }
-    if (!config.mouse_ghub && !config.arduino_move && !config.arduino_shoot) {
+    if (!config.mouse_ghub && !usesHwMove && !usesHwShoot) {
       warnings.push({ text: "win32api is detected in some games." });
     }
-    if (config.mouse_ghub && !config.arduino_move && !config.arduino_shoot) {
+    if (config.mouse_ghub && !usesHwMove && !usesHwShoot) {
       warnings.push({ text: "ghub is detected in some games." });
     }
-    if (!config.arduino_move) {
-      warnings.push({ text: "Using standard libraries for mouse moving such as `win32` or `Ghub driver` without bypassing, for example, how Arduino can speed up the account blocking process, use it at your own risk." });
+    if (!usesHwMove) {
+      warnings.push({ text: "Using standard libraries for mouse moving such as `win32` or `Ghub driver` without hardware passthrough (MAKCU or Arduino) increases detection risk." });
     }
-    if (!config.arduino_shoot && config.auto_shoot) {
-      warnings.push({ text: "Using standard libraries for mouse shooting such as `win32` or `Ghub driver` without bypassing, for example, how Arduino can speed up the account blocking process, use it at your own risk." });
+    if (!usesHwShoot && config.auto_shoot) {
+      warnings.push({ text: "Auto-shoot uses software clicks; enable `makcu_shoot` or `arduino_shoot` to route clicks through hardware." });
     }
     if (selectedMouseMethods > 1) {
       warnings.push({ text: "You use more than one mouse input method." });

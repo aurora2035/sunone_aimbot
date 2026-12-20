@@ -214,6 +214,11 @@ class Config:
         self.capture_publish_mode = str(self.capture_publish_mode).strip().lower()
         if self.capture_publish_mode not in {"latest", "queue"}:
             self.capture_publish_mode = "latest"
+        self.makcu_line_ending = str(getattr(self, "makcu_line_ending", "auto")).strip().lower()
+        if self.makcu_line_ending not in {"auto", "crlf", "cr", "lf"}:
+            self.makcu_line_ending = "auto"
+        if int(getattr(self, "makcu_baudrate", 4000000)) <= 0:
+            self.makcu_baudrate = 4000000
 
     def _get_random_window_name(self) -> str:
         try:

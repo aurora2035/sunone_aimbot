@@ -63,18 +63,22 @@ def Warnings():
         logger.warning("A small value of `AI_conf ` can lead to a large number of false positives.")
     
     # Mouse
+    use_makcu_move = bool(getattr(cfg, "makcu_move", False))
+    use_makcu_shoot = bool(getattr(cfg, "makcu_shoot", False))
+    use_hw_move = bool(cfg.arduino_move or use_makcu_move)
+    use_hw_shoot = bool(cfg.arduino_shoot or use_makcu_shoot)
     if IS_WINDOWS:
-        if not any([cfg.mouse_ghub, cfg.arduino_move, cfg.mouse_rzr]):
+        if not any([cfg.mouse_ghub, cfg.arduino_move, cfg.mouse_rzr, use_makcu_move]):
             logger.warning("win32api is detected in some games.")
-        if cfg.mouse_ghub and not cfg.arduino_move and not cfg.arduino_shoot:
+        if cfg.mouse_ghub and not use_hw_move and not use_hw_shoot:
             logger.warning("ghub is detected in some games.")
-        if not cfg.arduino_move:
-            logger.warning("Using standard libraries for mouse moving such as `win32` or `Ghub driver` without bypassing, for example, how Arduino can speed up the account blocking process, use it at your own risk.")
-        if not cfg.arduino_shoot and cfg.auto_shoot:
-            logger.warning("Using standard libraries for mouse shooting such as `win32` or `Ghub driver` without bypassing, for example, how Arduino can speed up the account blocking process, use it at your own risk.")
+        if not use_hw_move:
+            logger.warning("Using standard libraries for mouse moving such as `win32` or `Ghub driver` without hardware passthrough (e.g. MAKCU or Arduino) can increase detection risk.")
+        if not use_hw_shoot and cfg.auto_shoot:
+            logger.warning("Auto-shoot uses software clicks; enable `makcu_shoot` or `arduino_shoot` to route clicks through hardware.")
     elif IS_LINUX and importlib.util.find_spec("pynput") is None:
         logger.warning("pynput is not installed. Ubuntu hotkeys and native mouse input will be unavailable.")
-    selected_methods = sum([cfg.arduino_move, cfg.mouse_ghub, cfg.mouse_rzr])
+    selected_methods = sum([bool(cfg.arduino_move), bool(cfg.mouse_ghub), bool(cfg.mouse_rzr), use_makcu_move])
     if selected_methods > 1:
         raise ValueError("WARNING: You use more than one mouse input method.")
     

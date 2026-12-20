@@ -109,6 +109,16 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
     ("Arduino", "arduino_baudrate", "int", 115200),
     ("Arduino", "arduino_16_bit_mouse", "bool", False),
 
+    ("Makcu", "makcu_move", "bool", False),
+    ("Makcu", "makcu_shoot", "bool", False),
+    ("Makcu", "makcu_port", "str", "auto"),
+    ("Makcu", "makcu_baudrate", "int", 4000000),
+    ("Makcu", "makcu_auto_baud", "bool", True),
+    ("Makcu", "makcu_line_ending", "str", "auto"),
+    ("Makcu", "makcu_16_bit_mouse", "bool", True),
+    ("Makcu", "makcu_human_curve", "bool", False),
+    ("Makcu", "makcu_reconnect", "bool", True),
+
     ("AI", "AI_model_name", "str", "sunxds_0.8.0.pt"),
     ("AI", "ai_model_image_size", "int", 640),
     ("AI", "AI_conf", "float", 0.2),
