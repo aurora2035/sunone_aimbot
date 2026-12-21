@@ -162,3 +162,7 @@ close_mosa.py
 tranculdate_classes.py
 yolo11n.pt
 train.yaml
+
+# Runtime output
+logs/
+screenshots/
