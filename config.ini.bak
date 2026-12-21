@@ -1,0 +1,156 @@
+[Detection window]
+detection_window_width = 320
+detection_window_height = 320
+circle_capture = True
+
+[Capture Methods]
+capture_fps = 60
+bettercam_capture = False
+bettercam_monitor_id = 0
+bettercam_gpu_id = 0
+obs_capture = False
+obs_camera_id = 1
+mss_capture = True
+capture_publish_mode = latest
+bettercam_max_buffer_len = 4
+bettercam_acquire_timeout = 0.02
+
+[Aim]
+body_y_offset = 0.1
+hideout_targets = True
+disable_headshot = False
+disable_prediction = False
+prediction_interval = 2.0
+aim_mode = angular
+aim_game_profile = auto
+aim_yaw_per_count = 0.022
+aim_horizontal_fov = 106.26
+aim_vertical_fov = 0.0
+aim_cs2_sensitivity = 0.0
+aim_cs2_horizontal_fov = 106.26
+aim_cs2_vertical_fov = 0.0
+aim_cs2_aspect = auto
+aim_cs2_vertical_scale = 1.0
+aim_cs2_counts_scale = 1.0
+aim_ow2_sensitivity = 0.0
+aim_ow2_horizontal_fov = 103.0
+aim_ow2_vertical_fov = 0.0
+aim_ow2_vertical_scale = 1.0
+aim_ow2_counts_scale = 1.0
+aim_vertical_scale = 1.0
+aim_counts_scale = 1.0
+aim_smoothing = 0.65
+aim_deadzone_counts = 0.75
+aim_deadzone_deg = 0.025
+aim_max_counts_per_frame = 40.0
+aim_input_lag_ms = 8.0
+aim_prediction_max_ms = 100.0
+aim_prediction_max_offset_deg = 8.0
+aim_velocity_smoothing_ms = 35.0
+aim_max_target_speed = 900.0
+aim_reset_gap_ms = 120.0
+aim_prediction_scale = 1.0
+aim_compensate_self_motion = true
+aim_tracker_required = false
+aim_track_max_gap_ms = 150.0
+aim_head_hold_ms = 180.0
+aim_lost_grace_ms = 80.0
+aim_target_lock_mode = sticky
+aim_switch_delay_ms = 120.0
+aim_switch_max_radius = 0.35
+aim_lock_strength = 0.75
+aim_lock_strength_beep = True
+aim_bone_mode = head_priority
+aim_head_y_offset = 0.06
+aim_head_fallback_y_offset = 0.38
+aim_team_filter = auto
+aim_ignore_ally_occluded = true
+aim_filter_viewmodel = true
+aim_humanize = false
+aim_reaction_delay_ms = 0.0
+aim_humanize_jitter = 0.15
+monitor_width = 0
+monitor_height = 0
+aim_visibility_mode = off
+aim_visibility_iou = 0.15
+
+[Hotkeys]
+hotkey_targeting = RightMouseButton
+hotkey_lock_track = CapsLock
+hotkey_lock_strength = F5
+hotkey_lock_strength_down = None
+hotkey_exit = F2
+hotkey_pause = F3
+hotkey_reload_config = F4
+
+[Mouse]
+mouse_dpi = 1100
+mouse_sensitivity = 3.0
+mouse_fov_width = 40
+mouse_fov_height = 40
+mouse_min_speed_multiplier = 1.0
+mouse_max_speed_multiplier = 1.5
+mouse_lock_target = False
+mouse_auto_aim = False
+mouse_ghub = True
+mouse_rzr = False
+
+[Shooting]
+auto_shoot = False
+triggerbot = False
+force_click = False
+bscope_multiplier = 1.0
+
+[Arduino]
+arduino_move = False
+arduino_shoot = False
+arduino_port = auto
+arduino_baudrate = 9600
+arduino_16_bit_mouse = False
+
+[Makcu]
+makcu_move = False
+makcu_shoot = False
+makcu_port = auto
+makcu_baudrate = 4000000
+makcu_auto_baud = True
+makcu_line_ending = auto
+makcu_16_bit_mouse = True
+makcu_human_curve = False
+makcu_reconnect = True
+
+[AI]
+ai_model_name = sunxds_0.8.0.pt
+ai_model_image_size = 640
+ai_conf = 0.2
+ai_device = 0
+ai_enable_amd = False
+disable_tracker = False
+
+[overlay]
+show_overlay = False
+overlay_show_borders = True
+overlay_show_boxes = False
+overlay_show_target_line = False
+overlay_show_target_prediction_line = False
+overlay_show_labels = False
+overlay_show_conf = False
+
+[Debug window]
+show_window = True
+show_detection_speed = True
+show_window_fps = False
+show_boxes = True
+show_labels = False
+show_conf = True
+show_target_line = False
+show_target_prediction_line = False
+show_bscope_box = False
+show_history_points = False
+debug_window_always_on_top = True
+spawn_window_pos_x = 100
+spawn_window_pos_y = 100
+debug_window_scale_percent = 100
+debug_window_screenshot_key = End
+diag_lock_track_log = True
+

@@ -5,7 +5,8 @@ Pure NumPy/std-lib logic shared by the live pipeline and offline tests.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import math
 import time
 from typing import Iterable, Optional, Sequence
 
@@ -29,6 +30,7 @@ class Candidate:
     aim_part: str = "body"  # "head" | "body" | "hideout"
     box_x: Optional[float] = None  # geometric box centre for bScope
     box_y: Optional[float] = None
+    lock_id: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.box_x is None:
@@ -66,6 +68,7 @@ class SelectorConfig:
     switch_delay_ms: float = 120.0
     switch_max_radius: float = 0.35
     lost_grace_ms: float = 80.0
+    lock_strength: float = 0.50
 
 
 @dataclass
@@ -77,6 +80,32 @@ class _HeadAnchor:
     ref_bw: float
     ref_bh: float
     last_time: float
+
+
+@dataclass
+class _HoldLockState:
+    canonical_id: int
+    track_id: Optional[int]
+    alias_ids: set[int]
+    anchor_xyxy: tuple[float, float, float, float]
+    anchor_cx: float
+    anchor_cy: float
+    anchor_w: float
+    anchor_h: float
+    anchor_is_body: bool
+    last_aim_x: float
+    last_aim_y: float
+    last_seen_at: float
+    vx_px: float = 0.0
+    vy_px: float = 0.0
+    forbidden_track_ids: set[int] = field(default_factory=set)
+    forbidden_boxes: list[tuple[float, float, float, float]] = field(default_factory=list)
+
+    def all_ids(self) -> set[int]:
+        ids = set(self.alias_ids)
+        if self.track_id is not None:
+            ids.add(self.track_id)
+        return ids
 
 
 def active_class_ids(cfg: object) -> tuple[int, ...]:
@@ -171,12 +200,17 @@ class TargetSelector:
         self.config = config or SelectorConfig()
         self.last_track_id: Optional[int] = None
         self.last_index: Optional[int] = None
+        self._last_alias_track_ids: set[int] = set()
         self.sticky_hits = 0
         self._head_anchors: dict[int, _HeadAnchor] = {}
         self._last_seen_time: Optional[float] = None
         self._lost_at: Optional[float] = None
         self._had_active_lock: bool = False
         self._post_kill_hold: bool = False
+        self._was_strict_lock: bool = False
+        self._was_aim_active: bool = False
+        self._hold_lock: Optional[_HoldLockState] = None
+        self._next_hold_canonical_id: int = -1000
 
     def update_config(self, config: SelectorConfig) -> None:
         self.config = config
@@ -184,12 +218,297 @@ class TargetSelector:
     def reset(self) -> None:
         self.last_track_id = None
         self.last_index = None
+        self._last_alias_track_ids.clear()
         self.sticky_hits = 0
         self._head_anchors.clear()
         self._last_seen_time = None
         self._lost_at = None
         self._had_active_lock = False
         self._post_kill_hold = False
+        self._was_strict_lock = False
+        self._was_aim_active = False
+        self._hold_lock = None
+
+    def _clear_strict_lock_state(self) -> None:
+        self._hold_lock = None
+        self.last_track_id = None
+        self.last_index = None
+        self._last_alias_track_ids.clear()
+        self.sticky_hits = 0
+        self._last_seen_time = None
+        self._lost_at = None
+        self._had_active_lock = False
+        self._post_kill_hold = False
+
+    def _start_hold_lock(
+        self,
+        chosen: Candidate,
+        chosen_als: set[int],
+        aim_candidates: Sequence[Candidate],
+        body_box_map: dict[int, tuple[float, float, float, float]],
+        alias_map: dict[int, set[int]],
+        ts: float,
+    ) -> None:
+        if chosen.track_id is not None:
+            canonical_id = int(chosen.track_id)
+        else:
+            canonical_id = self._next_hold_canonical_id
+            self._next_hold_canonical_id -= 1
+        is_body = id(chosen) in body_box_map
+        abox = body_box_map[id(chosen)] if is_body else chosen.xyxy
+        acx = 0.5 * (abox[0] + abox[2])
+        acy = 0.5 * (abox[1] + abox[3])
+        aw = max(1.0, abox[2] - abox[0])
+        ah = max(1.0, abox[3] - abox[1])
+
+        forbidden: set[int] = set()
+        forbidden_boxes: list[tuple[float, float, float, float]] = []
+        for cand in aim_candidates:
+            if cand is chosen:
+                continue
+            for tid in alias_map.get(id(cand), ()):
+                if tid not in chosen_als:
+                    forbidden.add(tid)
+            if cand.track_id is not None and cand.track_id not in chosen_als:
+                forbidden.add(cand.track_id)
+            cbox = body_box_map.get(id(cand), cand.xyxy)
+            forbidden_boxes.append((
+                0.5 * (cbox[0] + cbox[2]),
+                0.5 * (cbox[1] + cbox[3]),
+                max(1.0, cbox[2] - cbox[0]),
+                max(1.0, cbox[3] - cbox[1]),
+            ))
+
+        self._hold_lock = _HoldLockState(
+            canonical_id=canonical_id,
+            track_id=chosen.track_id,
+            alias_ids=set(chosen_als),
+            anchor_xyxy=abox,
+            anchor_cx=acx,
+            anchor_cy=acy,
+            anchor_w=aw,
+            anchor_h=ah,
+            anchor_is_body=is_body,
+            last_aim_x=chosen.x,
+            last_aim_y=chosen.y,
+            last_seen_at=ts,
+            forbidden_track_ids=forbidden,
+            forbidden_boxes=forbidden_boxes[:16],
+        )
+
+    def _update_hold_lock(
+        self,
+        lock: _HoldLockState,
+        chosen: Candidate,
+        chosen_als: set[int],
+        aim_candidates: Sequence[Candidate],
+        body_box_map: dict[int, tuple[float, float, float, float]],
+        alias_map: dict[int, set[int]],
+        ts: float,
+    ) -> None:
+        lock.alias_ids |= chosen_als
+        if chosen.track_id is not None:
+            lock.track_id = chosen.track_id
+        for tid in lock.all_ids():
+            lock.forbidden_track_ids.discard(tid)
+
+        is_body = id(chosen) in body_box_map
+        dt = ts - lock.last_seen_at
+        if is_body or not lock.anchor_is_body:
+            cbox = body_box_map[id(chosen)] if is_body else chosen.xyxy
+            ccx = 0.5 * (cbox[0] + cbox[2])
+            ccy = 0.5 * (cbox[1] + cbox[3])
+            cw = max(1.0, cbox[2] - cbox[0])
+            ch = max(1.0, cbox[3] - cbox[1])
+            if 1e-4 <= dt <= 0.25 and is_body == lock.anchor_is_body:
+                raw_vx = (ccx - lock.anchor_cx) / dt
+                raw_vy = (ccy - lock.anchor_cy) / dt
+                lock.vx_px += 0.45 * (raw_vx - lock.vx_px)
+                lock.vy_px += 0.45 * (raw_vy - lock.vy_px)
+            lock.anchor_xyxy = cbox
+            lock.anchor_cx = ccx
+            lock.anchor_cy = ccy
+            lock.anchor_w = cw
+            lock.anchor_h = ch
+            lock.anchor_is_body = is_body
+        else:
+            # Body flickered out while attached head held the lock: translate the
+            # remembered body anchor gently with head motion so full-body re-entry
+            # keeps accurate size/IoU without collapsing to head size.
+            if 1e-4 <= dt <= 0.25:
+                dx_a = chosen.x - lock.last_aim_x
+                dy_a = chosen.y - lock.last_aim_y
+                raw_vx = dx_a / dt
+                raw_vy = dy_a / dt
+                lock.vx_px += 0.35 * (raw_vx - lock.vx_px)
+                lock.vy_px += 0.35 * (raw_vy - lock.vy_px)
+                lock.anchor_cx += dx_a
+                lock.anchor_cy += dy_a
+                x1, y1, x2, y2 = lock.anchor_xyxy
+                lock.anchor_xyxy = (x1 + dx_a, y1 + dy_a, x2 + dx_a, y2 + dy_a)
+
+        lock.last_aim_x = chosen.x
+        lock.last_aim_y = chosen.y
+        lock.last_seen_at = ts
+
+        own_ids = lock.all_ids()
+        new_forbidden_boxes: list[tuple[float, float, float, float]] = []
+        for cand in aim_candidates:
+            if cand is chosen:
+                continue
+            for tid in alias_map.get(id(cand), ()):
+                if tid not in own_ids:
+                    lock.forbidden_track_ids.add(tid)
+            if cand.track_id is not None and cand.track_id not in own_ids:
+                lock.forbidden_track_ids.add(cand.track_id)
+            cbox = body_box_map.get(id(cand), cand.xyxy)
+            new_forbidden_boxes.append((
+                0.5 * (cbox[0] + cbox[2]),
+                0.5 * (cbox[1] + cbox[3]),
+                max(1.0, cbox[2] - cbox[0]),
+                max(1.0, cbox[3] - cbox[1]),
+            ))
+        lock.forbidden_boxes = new_forbidden_boxes[:16]
+
+    def _match_strict_hold(
+        self,
+        lock: _HoldLockState,
+        aim_candidates: Sequence[Candidate],
+        body_box_map: dict[int, tuple[float, float, float, float]],
+        alias_map: dict[int, set[int]],
+        ts: float,
+        cam_shift_px: tuple[float, float] = (0.0, 0.0),
+    ) -> Optional[Candidate]:
+        locked_ids = lock.all_ids()
+
+        def _c_aliases(cand: Candidate) -> set[int]:
+            als = set(alias_map.get(id(cand), ()))
+            if cand.track_id is not None:
+                als.add(cand.track_id)
+            return als
+
+        def _c_box(cand: Candidate) -> tuple[float, float, float, float]:
+            return body_box_map.get(id(cand), cand.xyxy)
+
+        id_matches: list[Candidate] = []
+        for cand in aim_candidates:
+            als = _c_aliases(cand)
+            if (cand.track_id is not None and cand.track_id == lock.track_id) or (als & locked_ids):
+                id_matches.append(cand)
+
+        if id_matches:
+            if len(id_matches) == 1:
+                return id_matches[0]
+            return min(
+                id_matches,
+                key=lambda cand: math.hypot(
+                    0.5 * (_c_box(cand)[0] + _c_box(cand)[2]) - lock.anchor_cx,
+                    0.5 * (_c_box(cand)[1] + _c_box(cand)[3]) - lock.anchor_cy,
+                ),
+            )
+
+        dt_gap = ts - lock.last_seen_at
+        max_spatial_gap = 0.18 if lock.track_id is None else 0.45
+        if dt_gap < 0.0 or dt_gap > max_spatial_gap:
+            return None
+
+        shift_cap = max(36.0, lock.anchor_w * 2.0, lock.anchor_h * 0.9)
+        ext_dt = min(dt_gap, 0.20)
+        dx = max(-shift_cap, min(shift_cap, lock.vx_px * ext_dt))
+        dy = max(-shift_cap, min(shift_cap, lock.vy_px * ext_dt))
+        pred_cx = lock.anchor_cx + dx
+        pred_cy = lock.anchor_cy + dy
+        pred_box = (
+            lock.anchor_xyxy[0] + dx,
+            lock.anchor_xyxy[1] + dy,
+            lock.anchor_xyxy[2] + dx,
+            lock.anchor_xyxy[3] + dy,
+        )
+        gate = max(28.0, min(95.0, max(lock.anchor_w, lock.anchor_h) * 0.90) + dt_gap * 140.0)
+        anchor_area = max(1.0, lock.anchor_w * lock.anchor_h)
+        cam_sx = float(cam_shift_px[0]) if cam_shift_px else 0.0
+        cam_sy = float(cam_shift_px[1]) if cam_shift_px else 0.0
+        shift_mag = math.hypot(cam_sx, cam_sy)
+        if shift_mag >= 4.0 and dt_gap <= 0.25:
+            ray_ux = -cam_sx / shift_mag
+            ray_uy = -cam_sy / shift_mag
+        else:
+            ray_ux = 0.0
+            ray_uy = 0.0
+
+        best: Optional[Candidate] = None
+        best_rank = float("inf")
+        for cand in aim_candidates:
+            als = _c_aliases(cand)
+            if als & lock.forbidden_track_ids:
+                continue
+
+            has_body = id(cand) in body_box_map
+            cbox = body_box_map[id(cand)] if has_body else cand.xyxy
+            ccx = 0.5 * (cbox[0] + cbox[2])
+            ccy = 0.5 * (cbox[1] + cbox[3])
+            cw = max(1e-6, cbox[2] - cbox[0])
+            ch = max(1e-6, cbox[3] - cbox[1])
+            ov = _box_iou(cbox, pred_box)
+            dist = math.hypot(ccx - pred_cx, ccy - pred_cy)
+            if lock.forbidden_boxes:
+                d_other = min(math.hypot(ccx - fx, ccy - fy) for fx, fy, _, _ in lock.forbidden_boxes)
+                other_gate = max(20.0, min(cw, ch) * 0.65, dt_gap * 220.0)
+                if not als:
+                    if d_other <= other_gate and d_other < dist * 0.90:
+                        continue
+                elif ov < 0.15 and d_other <= other_gate and d_other < dist * 0.70:
+                    continue
+
+            cam_corr_ok = False
+            cam_corr_rank = float("inf")
+            if shift_mag >= 4.0 and dt_gap <= 0.25:
+                dx_s = ccx - lock.anchor_cx
+                dy_s = ccy - lock.anchor_cy
+                along = dx_s * ray_ux + dy_s * ray_uy
+                perp = math.hypot(dx_s - along * ray_ux, dy_s - along * ray_uy)
+                max_along = max(gate, shift_mag * 6.5 + 28.0)
+                max_perp = max(28.0, lock.anchor_w * 1.15)
+                if 0.0 < along <= max_along and perp <= max_perp:
+                    cam_corr_ok = True
+                    cam_corr_rank = gate + abs(along - shift_mag) + 1.5 * perp
+
+            matched = False
+            rank = dist
+            if has_body == lock.anchor_is_body:
+                area_ratio = max(1.0, cw * ch) / anchor_area
+                size_ok = 0.25 <= area_ratio <= 4.0
+                if size_ok and (dist <= gate or ov >= 0.15):
+                    matched = True
+                    rank = dist - ov * 40.0
+                elif size_ok and cam_corr_ok:
+                    matched = True
+                    rank = cam_corr_rank
+            elif lock.anchor_is_body and cand.cls == self.config.head_class:
+                head_exp_y = pred_box[1] + 0.18 * lock.anchor_h
+                head_dist = math.hypot(cand.x - pred_cx, cand.y - head_exp_y)
+                in_upper = (
+                    (pred_box[0] - 0.25 * lock.anchor_w) <= cand.x <= (pred_box[2] + 0.25 * lock.anchor_w)
+                    and (pred_box[1] - 0.35 * lock.anchor_h) <= cand.y <= (pred_box[1] + 0.55 * lock.anchor_h)
+                )
+                if in_upper and head_dist <= max(24.0, lock.anchor_w * 0.9, lock.anchor_h * 0.45):
+                    matched = True
+                    rank = head_dist
+            elif (not lock.anchor_is_body) and has_body:
+                in_upper = (
+                    (cbox[0] - 0.25 * cw) <= pred_cx <= (cbox[2] + 0.25 * cw)
+                    and (cbox[1] - 0.35 * ch) <= pred_cy <= (cbox[1] + 0.55 * ch)
+                )
+                head_dist = math.hypot(ccx - pred_cx, (cbox[1] + 0.18 * ch) - pred_cy)
+                if in_upper and head_dist <= max(24.0, cw * 0.9, ch * 0.45):
+                    matched = True
+                    rank = head_dist
+
+            if matched and rank < best_rank:
+                best_rank = rank
+                best = cand
+
+        return best
 
     def _clear_selection(self, ts: Optional[float], aim_active: bool) -> None:
         if aim_active and self._had_active_lock and self._lost_at is None:
@@ -197,6 +516,7 @@ class TargetSelector:
             self._post_kill_hold = True
         self.last_track_id = None
         self.last_index = None
+        self._last_alias_track_ids.clear()
         self.sticky_hits = 0
         self._had_active_lock = False
 
@@ -284,19 +604,40 @@ class TargetSelector:
         candidates: Sequence[Candidate],
         now: Optional[float] = None,
         aim_active: bool = False,
+        strict_lock: bool = False,
+        cam_shift_px: tuple[float, float] = (0.0, 0.0),
     ) -> Optional[Candidate]:
         """Return the chosen candidate or ``None``."""
 
         c = self.config
         ts = time.monotonic() if now is None else float(now)
+        strict_lock = bool(strict_lock)
+        prev_was_strict = self._was_strict_lock
+        prev_was_aim = self._was_aim_active
+
+        if prev_was_strict and not strict_lock:
+            self._clear_strict_lock_state()
+        elif strict_lock and not prev_was_strict:
+            self._hold_lock = None
+            if not prev_was_aim:
+                self._clear_strict_lock_state()
+
+        self._was_strict_lock = strict_lock
+        self._was_aim_active = bool(aim_active)
+
         if not aim_active:
             self._lost_at = None
             self._had_active_lock = False
             self._post_kill_hold = False
 
+        eff_strength = max(0.10, min(1.00, float(getattr(c, "lock_strength", 0.50))))
+        eff_head_hold_ms = float(c.head_hold_ms)
+        if eff_strength >= 0.85 and eff_head_hold_ms > 0.0:
+            eff_head_hold_ms = max(eff_head_hold_ms, 220.0 if eff_strength >= 0.95 else 200.0)
+
         # Prune expired head anchors.
-        if self._head_anchors and c.head_hold_ms > 0.0:
-            max_age_s = c.head_hold_ms / 1000.0
+        if self._head_anchors and eff_head_hold_ms > 0.0:
+            max_age_s = eff_head_hold_ms / 1000.0
             self._head_anchors = {
                 tid: anc for tid, anc in self._head_anchors.items() if ts - anc.last_time <= max_age_s
             }
@@ -304,8 +645,12 @@ class TargetSelector:
             self._head_anchors.clear()
 
         grace_s = max(0.0, float(getattr(c, "lost_grace_ms", 0.0)) / 1000.0)
+        if aim_active and grace_s > 0.0 and eff_strength >= 0.85:
+            grace_s = max(grace_s, 0.120 if eff_strength >= 0.95 else 0.100)
         eligible = self._eligible(candidates)
         if not eligible:
+            if strict_lock and self._hold_lock is not None:
+                return None
             if (
                 self.last_track_id is not None
                 and self._last_seen_time is not None
@@ -317,8 +662,17 @@ class TargetSelector:
 
         self._apply_visibility(eligible)
         if c.visibility_mode == "drop":
-            eligible = [x for x in eligible if x.visible]
+            if strict_lock and self._hold_lock is not None:
+                locked_ids = self._hold_lock.all_ids()
+                eligible = [
+                    x for x in eligible
+                    if x.visible or (x.track_id is not None and x.track_id in locked_ids)
+                ]
+            else:
+                eligible = [x for x in eligible if x.visible]
             if not eligible:
+                if strict_lock and self._hold_lock is not None:
+                    return None
                 if (
                     self.last_track_id is not None
                     and self._last_seen_time is not None
@@ -341,6 +695,8 @@ class TargetSelector:
 
         aim_candidates: list[Candidate] = []
         used_heads: set[int] = set()
+        alias_map: dict[int, set[int]] = {}
+        body_box_map: dict[int, tuple[float, float, float, float]] = {}
 
         for body in bodies:
             attached_head: Optional[Candidate] = None
@@ -351,7 +707,7 @@ class TargetSelector:
                 used_heads.add(attached_head.index)
                 tid = body.track_id if body.track_id is not None else attached_head.track_id
                 hits = max(body.hits, attached_head.hits)
-                if body.track_id is not None and c.head_hold_ms > 0.0 and body.w > 0.0 and body.h > 0.0:
+                if body.track_id is not None and eff_head_hold_ms > 0.0 and body.w > 0.0 and body.h > 0.0:
                     prev = self._head_anchors.get(body.track_id)
                     bw_stab = min(body.w, prev.ref_bw * 1.15) if (prev is not None and prev.ref_bw > 0.0) else body.w
                     bh_stab = min(body.h, prev.ref_bh * 1.15) if (prev is not None and prev.ref_bh > 0.0) else body.h
@@ -375,25 +731,26 @@ class TargetSelector:
                     )
 
                 aim_y = attached_head.y + head_y_offset * attached_head.h
-                aim_candidates.append(
-                    Candidate(
-                        index=attached_head.index,
-                        x=attached_head.x,
-                        y=aim_y,
-                        w=attached_head.w,
-                        h=attached_head.h,
-                        cls=attached_head.cls,
-                        confidence=attached_head.confidence,
-                        track_id=tid,
-                        xyxy=attached_head.xyxy,
-                        visible=body.visible,
-                        occluded_by=body.occluded_by,
-                        hits=hits,
-                        aim_part="head",
-                        box_x=attached_head.x,
-                        box_y=attached_head.y,
-                    )
+                cand_obj = Candidate(
+                    index=attached_head.index,
+                    x=attached_head.x,
+                    y=aim_y,
+                    w=attached_head.w,
+                    h=attached_head.h,
+                    cls=attached_head.cls,
+                    confidence=attached_head.confidence,
+                    track_id=tid,
+                    xyxy=attached_head.xyxy,
+                    visible=body.visible,
+                    occluded_by=body.occluded_by,
+                    hits=hits,
+                    aim_part="head",
+                    box_x=attached_head.x,
+                    box_y=attached_head.y,
                 )
+                alias_map[id(cand_obj)] = {t for t in (body.track_id, attached_head.track_id) if t is not None}
+                body_box_map[id(cand_obj)] = body.xyxy
+                aim_candidates.append(cand_obj)
             elif (
                 eff_bone != "upper_body"
                 and body.track_id is not None
@@ -407,69 +764,69 @@ class TargetSelector:
                 hw = bw_stab * anc.rel_w
                 hh = bh_stab * anc.rel_h
                 aim_y = hy + head_y_offset * hh
-                aim_candidates.append(
-                    Candidate(
-                        index=body.index,
-                        x=hx,
-                        y=aim_y,
-                        w=hw,
-                        h=hh,
-                        cls=c.head_class,
-                        confidence=body.confidence,
-                        track_id=body.track_id,
-                        xyxy=(hx - hw * 0.5, hy - hh * 0.5, hx + hw * 0.5, hy + hh * 0.5),
-                        visible=body.visible,
-                        occluded_by=body.occluded_by,
-                        hits=body.hits,
-                        aim_part="head",
-                        box_x=hx,
-                        box_y=hy,
-                    )
+                cand_obj = Candidate(
+                    index=body.index,
+                    x=hx,
+                    y=aim_y,
+                    w=hw,
+                    h=hh,
+                    cls=c.head_class,
+                    confidence=body.confidence,
+                    track_id=body.track_id,
+                    xyxy=(hx - hw * 0.5, hy - hh * 0.5, hx + hw * 0.5, hy + hh * 0.5),
+                    visible=body.visible,
+                    occluded_by=body.occluded_by,
+                    hits=body.hits,
+                    aim_part="head",
+                    box_x=hx,
+                    box_y=hy,
                 )
+                body_box_map[id(cand_obj)] = body.xyxy
+                aim_candidates.append(cand_obj)
             elif eff_bone == "head_only":
                 aim_y = body.y - head_fb_offset * body.h
                 est_h = max(8.0, body.h * 0.22)
                 est_w = min(max(8.0, body.w * 0.42), est_h * 1.15)
-                aim_candidates.append(
-                    Candidate(
-                        index=body.index,
-                        x=body.x,
-                        y=aim_y,
-                        w=est_w,
-                        h=est_h,
-                        cls=c.head_class,
-                        confidence=body.confidence,
-                        track_id=body.track_id,
-                        xyxy=(body.x - est_w * 0.5, aim_y - est_h * 0.5, body.x + est_w * 0.5, aim_y + est_h * 0.5),
-                        visible=body.visible,
-                        occluded_by=body.occluded_by,
-                        hits=body.hits,
-                        aim_part="head",
-                        box_x=body.x,
-                        box_y=aim_y,
-                    )
+                cand_obj = Candidate(
+                    index=body.index,
+                    x=body.x,
+                    y=aim_y,
+                    w=est_w,
+                    h=est_h,
+                    cls=c.head_class,
+                    confidence=body.confidence,
+                    track_id=body.track_id,
+                    xyxy=(body.x - est_w * 0.5, aim_y - est_h * 0.5, body.x + est_w * 0.5, aim_y + est_h * 0.5),
+                    visible=body.visible,
+                    occluded_by=body.occluded_by,
+                    hits=body.hits,
+                    aim_part="head",
+                    box_x=body.x,
+                    box_y=aim_y,
                 )
+                body_box_map[id(cand_obj)] = body.xyxy
+                aim_candidates.append(cand_obj)
             else:
                 aim_y = body.y - c.body_y_offset * body.h
-                aim_candidates.append(
-                    Candidate(
-                        index=body.index,
-                        x=body.x,
-                        y=aim_y,
-                        w=body.w,
-                        h=body.h,
-                        cls=body.cls,
-                        confidence=body.confidence,
-                        track_id=body.track_id,
-                        xyxy=body.xyxy,
-                        visible=body.visible,
-                        occluded_by=body.occluded_by,
-                        hits=body.hits,
-                        aim_part="body",
-                        box_x=body.x,
-                        box_y=body.y,
-                    )
+                cand_obj = Candidate(
+                    index=body.index,
+                    x=body.x,
+                    y=aim_y,
+                    w=body.w,
+                    h=body.h,
+                    cls=body.cls,
+                    confidence=body.confidence,
+                    track_id=body.track_id,
+                    xyxy=body.xyxy,
+                    visible=body.visible,
+                    occluded_by=body.occluded_by,
+                    hits=body.hits,
+                    aim_part="body",
+                    box_x=body.x,
+                    box_y=body.y,
                 )
+                body_box_map[id(cand_obj)] = body.xyxy
+                aim_candidates.append(cand_obj)
 
         if eff_bone != "upper_body":
             for head in heads:
@@ -519,7 +876,16 @@ class TargetSelector:
 
         if c.tracker_required:
             confirmed = [cand for cand in aim_candidates if cand.track_id is not None and cand.hits >= 2]
+            if strict_lock and self._hold_lock is not None:
+                locked_ids = self._hold_lock.all_ids()
+                confirmed = [
+                    cand for cand in aim_candidates
+                    if (cand.track_id is not None and cand.hits >= 2)
+                    or (cand.track_id is not None and cand.track_id in locked_ids)
+                ]
             if not confirmed:
+                if strict_lock and self._hold_lock is not None:
+                    return None
                 if (
                     self.last_track_id is not None
                     and self._last_seen_time is not None
@@ -531,6 +897,8 @@ class TargetSelector:
             aim_candidates = confirmed
 
         if not aim_candidates:
+            if strict_lock and self._hold_lock is not None:
+                return None
             if (
                 self.last_track_id is not None
                 and self._last_seen_time is not None
@@ -543,12 +911,25 @@ class TargetSelector:
         eff_lock = "hard" if c.lock_target else str(getattr(c, "target_lock_mode", "sticky")).strip().lower()
         if eff_lock not in {"sticky", "hard", "nearest"}:
             eff_lock = "sticky"
+        if eff_strength >= 0.95 and aim_active and eff_lock == "sticky":
+            eff_lock = "hard"
+
+        def _aliases_for(cand: Candidate) -> set[int]:
+            als = set(alias_map.get(id(cand), ()))
+            if cand.track_id is not None:
+                als.add(cand.track_id)
+            return als
 
         def score(cand: Candidate) -> float:
             dist = self._screen_distance(cand)
             conf_bonus = (cand.confidence - 0.5) * 0.04
             sticky_bonus = 0.0
-            if self.last_track_id is not None and cand.track_id == self.last_track_id:
+            cand_als = _aliases_for(cand)
+            same_track = (
+                (self.last_track_id is not None and cand.track_id == self.last_track_id)
+                or bool(self._last_alias_track_ids and (cand_als & self._last_alias_track_ids))
+            )
+            if same_track:
                 sticky_bonus = 0.03 if eff_lock == "nearest" else 0.06
             elif cand.index == self.last_index and cand.track_id is None:
                 sticky_bonus = 0.01
@@ -559,62 +940,123 @@ class TargetSelector:
             return dist - conf_bonus - sticky_bonus - confirm_bonus + occlusion_penalty
 
         prev: Optional[Candidate] = None
-        if self.last_track_id is not None:
-            prev = next((cand for cand in aim_candidates if cand.track_id == self.last_track_id), None)
-
-        if prev is not None:
-            if eff_lock == "hard" and aim_active:
-                chosen = prev
+        if strict_lock:
+            if self._hold_lock is not None:
+                chosen = self._match_strict_hold(
+                    self._hold_lock, aim_candidates, body_box_map, alias_map, ts, cam_shift_px=cam_shift_px
+                )
+                if chosen is None:
+                    # Keep tracking known bystanders across missing-target frames so they
+                    # cannot drift into the last lock zone and hijack it, without blacklisting
+                    # the locked target itself if it briefly flickers or recovers.
+                    lock = self._hold_lock
+                    own_ids = lock.all_ids()
+                    updated_fb: list[tuple[float, float, float, float]] = []
+                    for cand in aim_candidates:
+                        als = _aliases_for(cand)
+                        if als & own_ids:
+                            continue
+                        cbox = body_box_map.get(id(cand), cand.xyxy)
+                        ccx = 0.5 * (cbox[0] + cbox[2])
+                        ccy = 0.5 * (cbox[1] + cbox[3])
+                        cw = max(1.0, cbox[2] - cbox[0])
+                        ch = max(1.0, cbox[3] - cbox[1])
+                        is_known_tid = bool(als & lock.forbidden_track_ids)
+                        d_anchor = math.hypot(ccx - lock.anchor_cx, ccy - lock.anchor_cy)
+                        d_other = (
+                            min(math.hypot(ccx - fx, ccy - fy) for fx, fy, _, _ in lock.forbidden_boxes)
+                            if lock.forbidden_boxes
+                            else float("inf")
+                        )
+                        if is_known_tid or (lock.forbidden_boxes and d_other <= d_anchor * 0.90):
+                            updated_fb.append((ccx, ccy, cw, ch))
+                            for tid in als:
+                                lock.forbidden_track_ids.add(tid)
+                    if updated_fb:
+                        lock.forbidden_boxes = updated_fb[:16]
+                    return None
+                prev = chosen
+                chosen_als = _aliases_for(chosen)
+                self._update_hold_lock(
+                    self._hold_lock, chosen, chosen_als, aim_candidates, body_box_map, alias_map, ts
+                )
+                chosen.lock_id = self._hold_lock.canonical_id
             else:
-                best = min(aim_candidates, key=score)
-                if best.track_id == prev.track_id:
-                    chosen = prev
-                elif eff_lock == "nearest":
-                    chosen = prev if self._screen_distance(prev) <= self._screen_distance(best) + 0.025 else best
-                else:
-                    # Sticky mode: stay locked unless the player deliberately pulled
-                    # the crosshair close onto another enemy.
-                    prev_dist = self._screen_distance(prev)
-                    best_dist = self._screen_distance(best)
-                    deliberate_pull = best_dist < 0.085 and prev_dist > best_dist + 0.14
-                    if not deliberate_pull and (prev_dist <= best_dist + 0.14 or prev_dist < 0.18):
-                        chosen = prev
-                    else:
-                        chosen = best
+                if self.last_track_id is not None:
+                    prev = next((cand for cand in aim_candidates if cand.track_id == self.last_track_id), None)
+                if prev is None and self._last_alias_track_ids:
+                    prev = next((cand for cand in aim_candidates if _aliases_for(cand) & self._last_alias_track_ids), None)
+                chosen = prev if prev is not None else min(aim_candidates, key=score)
+                chosen_als = _aliases_for(chosen)
+                self._start_hold_lock(
+                    chosen, chosen_als, aim_candidates, body_box_map, alias_map, ts
+                )
+                chosen.lock_id = self._hold_lock.canonical_id
         else:
-            # Previously tracked target disappeared (brief drop or killed).
-            if (
-                aim_active
-                and self.last_track_id is not None
-                and eff_lock in {"hard", "sticky"}
-                and self._last_seen_time is not None
-                and (ts - self._last_seen_time) <= grace_s
-            ):
-                # Hold briefly so 1-2 frame detector dropouts don't snap to a distant player.
-                return None
-
             if self.last_track_id is not None:
-                self._clear_selection(ts, aim_active)
+                prev = next((cand for cand in aim_candidates if cand.track_id == self.last_track_id), None)
+            if prev is None and self._last_alias_track_ids:
+                prev = next((cand for cand in aim_candidates if _aliases_for(cand) & self._last_alias_track_ids), None)
 
-            switch_delay_s = max(0.0, float(getattr(c, "switch_delay_ms", 0.0)) / 1000.0)
-            if aim_active and self._post_kill_hold and self._lost_at is not None and switch_delay_s > 0.0:
-                if (ts - self._lost_at) < switch_delay_s:
+            if prev is not None:
+                if eff_lock == "hard" and aim_active:
+                    chosen = prev
+                else:
+                    best = min(aim_candidates, key=score)
+                    if best is prev or (best.track_id is not None and best.track_id == prev.track_id):
+                        chosen = prev
+                    elif eff_lock == "nearest":
+                        chosen = prev if self._screen_distance(prev) <= self._screen_distance(best) + 0.025 else best
+                    else:
+                        # Sticky mode: stay locked unless the player deliberately pulled
+                        # the crosshair close onto another enemy.
+                        prev_dist = self._screen_distance(prev)
+                        best_dist = self._screen_distance(best)
+                        pull_thresh = 0.055 if eff_strength >= 0.85 else 0.085
+                        gap_thresh = 0.22 if eff_strength >= 0.85 else 0.14
+                        hold_radius = 0.26 if eff_strength >= 0.85 else 0.18
+                        deliberate_pull = best_dist < pull_thresh and prev_dist > best_dist + gap_thresh
+                        if not deliberate_pull and (prev_dist <= best_dist + gap_thresh or prev_dist < hold_radius):
+                            chosen = prev
+                        else:
+                            chosen = best
+            else:
+                # Previously tracked target disappeared (brief drop or killed).
+                if (
+                    aim_active
+                    and self.last_track_id is not None
+                    and eff_lock in {"hard", "sticky"}
+                    and self._last_seen_time is not None
+                    and (ts - self._last_seen_time) <= grace_s
+                ):
+                    # Hold briefly so 1-2 frame detector dropouts don't snap to a distant player.
                     return None
 
-            pool = aim_candidates
-            switch_radius = float(getattr(c, "switch_max_radius", 0.0))
-            if aim_active and self._post_kill_hold and 0.0 < switch_radius < 1.0:
-                pool = [cand for cand in aim_candidates if self._screen_distance(cand) <= switch_radius]
-                if not pool:
-                    return None
+                if self.last_track_id is not None:
+                    self._clear_selection(ts, aim_active)
 
-            chosen = min(pool, key=score)
+                switch_delay_s = max(0.0, float(getattr(c, "switch_delay_ms", 0.0)) / 1000.0)
+                if aim_active and self._post_kill_hold and self._lost_at is not None and switch_delay_s > 0.0:
+                    if (ts - self._lost_at) < switch_delay_s:
+                        return None
+
+                pool = aim_candidates
+                switch_radius = float(getattr(c, "switch_max_radius", 0.0))
+                if aim_active and self._post_kill_hold and 0.0 < switch_radius < 1.0:
+                    pool = [cand for cand in aim_candidates if self._screen_distance(cand) <= switch_radius]
+                    if not pool:
+                        return None
+
+                chosen = min(pool, key=score)
 
         self._last_seen_time = ts
-        if chosen.track_id == self.last_track_id and chosen.track_id is not None:
+        chosen_als = _aliases_for(chosen)
+        if chosen is prev or (chosen.track_id == self.last_track_id and chosen.track_id is not None):
             self.sticky_hits += 1
+            self._last_alias_track_ids = self._last_alias_track_ids | chosen_als if chosen is prev else chosen_als
         else:
             self.sticky_hits = 1
+            self._last_alias_track_ids = chosen_als
         self.last_track_id = chosen.track_id
         self.last_index = chosen.index
         if aim_active:

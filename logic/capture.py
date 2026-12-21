@@ -105,20 +105,41 @@ class Capture(threading.Thread):
             self.setup_mss()
 
     def _release_backend(self):
-        if self.bc is not None:
+        bc = getattr(self, "bc", None)
+        if bc is not None:
             try:
-                if self.bc.is_capturing:
-                    self.bc.stop()
+                if getattr(bc, "is_capturing", False):
+                    bc.stop()
+            except Exception:
+                pass
             finally:
                 self.bc = None
 
-        if self.obs_camera is not None:
-            self.obs_camera.release()
-            self.obs_camera = None
+        obs_camera = getattr(self, "obs_camera", None)
+        if obs_camera is not None:
+            try:
+                obs_camera.release()
+            except Exception:
+                pass
+            finally:
+                self.obs_camera = None
 
-        if self.sct is not None:
-            self.sct.close()
-            self.sct = None
+        sct = getattr(self, "sct", None)
+        if sct is not None:
+            try:
+                sct.close()
+            except Exception:
+                pass
+            finally:
+                self.sct = None
+
+    def _log_capture_warning(self, backend_name: str, exc: Exception) -> None:
+        now = time.monotonic()
+        last_warn = float(getattr(self, "_last_capture_warn_at", 0.0) or 0.0)
+        if now - last_warn >= 2.0:
+            self._last_capture_warn_at = now
+            streak = int(getattr(self, "_capture_error_streak", 0) or 0)
+            logger.warning(f"[Capture] {backend_name} frame grab failed (streak={streak}): {exc}")
 
     def setup_bettercam(self):
         import bettercam
@@ -164,27 +185,38 @@ class Capture(threading.Thread):
         bc_idle_since = None
         try:
             while self.running:
-                frame = self.capture_frame()
+                try:
+                    frame = self.capture_frame()
+                except Exception as exc:
+                    self._capture_error_streak = int(getattr(self, "_capture_error_streak", 0) or 0) + 1
+                    if self.running:
+                        self._log_capture_warning(str(getattr(self, "_capture_backend", "unknown")), exc)
+                    frame = None
                 if frame is not None:
                     bc_idle_since = None
                     self._publish_frame(frame)
-                elif self._capture_backend == "bettercam":
+                elif getattr(self, "_capture_backend", None) == "bettercam":
                     now = time.perf_counter()
                     if bc_idle_since is None:
                         bc_idle_since = now
-                    timeout_s = max(0.001, float(getattr(cfg, "bettercam_acquire_timeout", 0.02) or 0.02))
+                    timeout_s = max(0.001, float(getattr(self, "bettercam_acquire_timeout", 0.02) or 0.02))
                     if now - bc_idle_since >= timeout_s:
                         time.sleep(min(0.005, max(0.001, timeout_s * 0.25)))
                     else:
                         time.sleep(0.001)
+                elif int(getattr(self, "_capture_error_streak", 0) or 0) > 0:
+                    time.sleep(0.05)
 
-                if self._capture_backend != "bettercam":
+                if getattr(self, "_capture_backend", None) != "bettercam":
                     bc_idle_since = None
                     next_frame_at = self._sleep_until_next_frame(next_frame_at)
         finally:
             self._release_backend()
 
     def capture_frame(self):
+        if not getattr(self, "running", True):
+            return None
+
         with self._backend_lock:
             if self._capture_backend == "bettercam":
                 bc = self.bc
@@ -192,22 +224,54 @@ class Capture(threading.Thread):
                 bc = None
 
             if self._capture_backend == "obs" and self.obs_camera is not None:
-                ret_val, img = self.obs_camera.read()
-                return img if ret_val else None
+                try:
+                    ret_val, img = self.obs_camera.read()
+                    if ret_val:
+                        self._capture_error_streak = 0
+                        return img
+                    return None
+                except Exception as exc:
+                    self._capture_error_streak = int(getattr(self, "_capture_error_streak", 0) or 0) + 1
+                    if self.running:
+                        self._log_capture_warning("OBS", exc)
+                    return None
 
             if self._capture_backend == "mss" and self.monitor is not None:
-                if self.sct is None:
-                    self.sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
-                screenshot = self.sct.grab(self.monitor)
-                img = np.frombuffer(screenshot.bgra, np.uint8).reshape((screenshot.height, screenshot.width, 4))
-                return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+                try:
+                    if self.sct is None:
+                        self.sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
+                    screenshot = self.sct.grab(self.monitor)
+                    img = np.frombuffer(screenshot.bgra, np.uint8).reshape((screenshot.height, screenshot.width, 4))
+                    self._capture_error_streak = 0
+                    return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
+                except Exception as exc:
+                    self._capture_error_streak = int(getattr(self, "_capture_error_streak", 0) or 0) + 1
+                    sct = self.sct
+                    self.sct = None
+                    if sct is not None:
+                        try:
+                            sct.close()
+                        except Exception:
+                            pass
+                    if self.running:
+                        self._log_capture_warning("MSS", exc)
+                        prev_monitor = dict(self.monitor) if isinstance(self.monitor, dict) else self.monitor
+                        try:
+                            self.setup_mss()
+                        except Exception:
+                            self.monitor = prev_monitor
+                    return None
 
         if bc is not None:
             try:
-                return bc.get_latest_frame()
+                frame = bc.get_latest_frame()
+                if frame is not None:
+                    self._capture_error_streak = 0
+                return frame
             except Exception as e:
+                self._capture_error_streak = int(getattr(self, "_capture_error_streak", 0) or 0) + 1
                 if self.running:
-                    logger.warning(f"[Capture] BetterCam frame read failed: {e}")
+                    self._log_capture_warning("BetterCam", e)
 
         return None
 
@@ -428,6 +492,8 @@ class Capture(threading.Thread):
 Sunone Aimbot is started! (Version {version})
 Hotkeys:
 [{cfg.hotkey_targeting}] - Aiming at the target
+[{getattr(cfg, "hotkey_lock_track", "CapsLock")}] - Hold to auto-track & lock single enemy
+[{getattr(cfg, "hotkey_lock_strength", "F5")}] - Cycle lock adhesion strength (Light -> MAX GLUE)
 [{cfg.hotkey_exit}] - EXIT
 [{cfg.hotkey_pause}] - PAUSE AIM
 [{cfg.hotkey_reload_config}] - Reload config

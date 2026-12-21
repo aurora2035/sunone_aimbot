@@ -217,6 +217,29 @@ class Visuals(threading.Thread):
                 for x, y in draw_history_point_data:
                     if cfg.show_window:
                         cv2.circle(self.image, (int(x), int(y)), radius=1, color=(0, 0, 255), thickness=2)
+
+            if cfg.show_window and self.image is not None:
+                try:
+                    from logic.aim_engine import describe_lock_strength, normalize_lock_strength
+
+                    s_val = normalize_lock_strength(getattr(cfg, "aim_lock_strength", 0.50))
+                    lv, tag, _zh = describe_lock_strength(s_val)
+                    hk = str(getattr(cfg, "hotkey_lock_strength", "F5")).split(",")[0].strip() or "F5"
+                    hud_text = f"LOCK Lv.{lv} {tag} ({int(round(s_val * 100))}%) [{hk}]"
+                    hud_color = (60, 110, 255) if lv >= 5 else ((0, 220, 255) if lv == 4 else (140, 255, 160))
+                    h_img = self.image.shape[0]
+                    cv2.putText(
+                        self.image,
+                        hud_text,
+                        (8, max(16, h_img - 8)),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.42,
+                        hud_color,
+                        1,
+                        cv2.LINE_AA,
+                    )
+                except Exception:
+                    pass
                     
             # debug window: resize
             if cfg.show_window:

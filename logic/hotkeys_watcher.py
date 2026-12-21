@@ -27,6 +27,9 @@ class HotkeysWatcher(threading.Thread):
         self.app_pause = 0
         self.clss = self.active_classes()
         self._next_config_poll_at = 0.0
+        self._lock_strength_up_prev = False
+        self._lock_strength_down_prev = False
+        self._persist_lock_strength = True
 
         self.start()
 
@@ -51,6 +54,12 @@ class HotkeysWatcher(threading.Thread):
                 except Exception:
                     pass
                 try:
+                    from logic.session_diag import session_diag
+
+                    session_diag.stop(timeout=1.5)
+                except Exception:
+                    pass
+                try:
                     capture.Quit()
                 except Exception:
                     pass
@@ -62,9 +71,77 @@ class HotkeysWatcher(threading.Thread):
                 os._exit(0)
             time.sleep(0.01)
 
+    @staticmethod
+    def _any_pressed(key_list) -> bool:
+        for key_name in key_list or ():
+            name = str(key_name).strip()
+            if name and name.lower() != "none" and input_backend.is_pressed(name):
+                return True
+        return False
+
+    @staticmethod
+    def _beep_lock_strength(level: int) -> None:
+        if not getattr(cfg, "aim_lock_strength_beep", True) or os.name != "nt":
+            return
+
+        def _play():
+            try:
+                import winsound
+
+                freqs = {1: (480, 40), 2: (660, 40), 3: (880, 45), 4: (1100, 50)}
+                if level >= 5:
+                    winsound.Beep(1320, 40)
+                    winsound.Beep(1660, 55)
+                else:
+                    hz, ms = freqs.get(level, (660, 40))
+                    winsound.Beep(hz, ms)
+            except Exception:
+                pass
+
+        threading.Thread(target=_play, name="LockBeep", daemon=True).start()
+
     def process_hotkeys(self, cfg_reload_prev_state):
         self.app_pause = -1 if input_backend.is_pressed(cfg.hotkey_pause) else 0
         app_reload_cfg = input_backend.is_pressed(cfg.hotkey_reload_config)
+
+        up_keys = getattr(cfg, "hotkey_lock_strength_list", None)
+        if up_keys is None:
+            raw_up = str(getattr(cfg, "hotkey_lock_strength", "F5"))
+            up_keys = [t.strip() for t in raw_up.split(",") if t.strip() and t.strip().lower() != "none"]
+        down_keys = getattr(cfg, "hotkey_lock_strength_down_list", None)
+        if down_keys is None:
+            raw_down = str(getattr(cfg, "hotkey_lock_strength_down", "None"))
+            down_keys = [t.strip() for t in raw_down.split(",") if t.strip() and t.strip().lower() != "none"]
+
+        up_pressed = self._any_pressed(up_keys)
+        down_pressed = self._any_pressed(down_keys)
+        up_prev = bool(getattr(self, "_lock_strength_up_prev", False))
+        down_prev = bool(getattr(self, "_lock_strength_down_prev", False))
+        persist = bool(getattr(self, "_persist_lock_strength", True))
+
+        if up_pressed and not up_prev:
+            try:
+                _val, level, _tag, _zh = mouse.cycle_lock_strength(
+                    direction=1,
+                    wrap=not bool(down_keys),
+                    persist=persist,
+                )
+                self._beep_lock_strength(level)
+            except Exception as exc:
+                logger.error("[Hotkeys] Lock strength cycle failed: %s", exc)
+        elif down_pressed and not down_prev:
+            try:
+                _val, level, _tag, _zh = mouse.cycle_lock_strength(
+                    direction=-1,
+                    wrap=False,
+                    persist=persist,
+                )
+                self._beep_lock_strength(level)
+            except Exception as exc:
+                logger.error("[Hotkeys] Lock strength step-down failed: %s", exc)
+
+        self._lock_strength_up_prev = up_pressed
+        self._lock_strength_down_prev = down_pressed
 
         if app_reload_cfg and not cfg_reload_prev_state:
             try:
@@ -110,6 +187,17 @@ class HotkeysWatcher(threading.Thread):
             self.clss = self.active_classes()
         except Exception as exc:
             logger.error("[Hotkeys] Failed to refresh active classes on reload: %s", exc)
+
+        try:
+            from logic.session_diag import session_diag
+
+            want_diag = bool(getattr(cfg, "diag_lock_track_log", True))
+            if want_diag and not session_diag.enabled:
+                session_diag.enable(base_dir="logs", cfg=cfg, capture=capture, mouse=mouse)
+            elif not want_diag and session_diag.enabled:
+                session_diag.disable(timeout=1.5)
+        except Exception as exc:
+            logger.error("[Hotkeys] Failed to toggle session diagnostics on reload: %s", exc)
 
         if cfg.show_window == False:
             try:

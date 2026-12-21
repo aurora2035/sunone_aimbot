@@ -15,6 +15,7 @@ import numpy as np
 from logic.config_watcher import cfg
 from logic.model_classes import is_head_class
 from logic.pipeline import AimPipeline
+from logic.session_diag import session_diag
 
 
 class Target:
@@ -87,6 +88,12 @@ class FrameParser:
 
         mouse.poll_game_profile()
         aim_active = mouse.is_aim_active()
+        strict_lock = mouse.is_lock_track_active()
+        cam_shift_px = mouse.consume_tracker_camera_shift_px(now)
+        diag_enabled = bool(session_diag.enabled)
+        raw_boxes_diag = np.array(boxes_xyxy, copy=True) if diag_enabled else boxes_xyxy
+        raw_classes_diag = np.array(classes, copy=True) if diag_enabled else classes
+        raw_confs_diag = np.array(confidences, copy=True) if diag_enabled else confidences
         result = self.pipeline.process_detections(
             boxes_xyxy,
             classes,
@@ -100,6 +107,8 @@ class FrameParser:
             aim_active=aim_active,
             image_bgr=image,
             detected_game=mouse.detected_game,
+            strict_lock=strict_lock,
+            cam_shift_px=cam_shift_px,
         )
 
         active = set(hotkeys_watcher.clss or [])
@@ -119,6 +128,7 @@ class FrameParser:
                 "h": target.h,
                 "cls": target.cls,
                 "track_id": target.track_id,
+                "lock_id": getattr(target, "lock_id", None),
                 "aim_part": target.aim_part,
                 "timestamp": now,
             })
@@ -140,6 +150,25 @@ class FrameParser:
                     shooting.submit(mouse.bScope, True)
                 else:
                     shooting.submit(False, False)
+        if diag_enabled:
+            session_diag.record_frame(
+                now=now,
+                cfg=cfg,
+                mouse=mouse,
+                selector=self.pipeline.selector,
+                raw_boxes_xyxy=raw_boxes_diag,
+                raw_classes=raw_classes_diag,
+                raw_confidences=raw_confs_diag,
+                result=result,
+                raw_image=image,
+                aim_active=aim_active,
+                strict_lock=strict_lock,
+                shooting_state=mouse.get_shooting_key_state(),
+                cam_shift_px=cam_shift_px,
+                aim_output=mouse.last_aim_output,
+                dispatch_info=mouse.last_dispatch_info,
+                circle_capture=bool(getattr(cfg, "circle_capture", False)),
+            )
         return target
 
     def _draw_boxes(self, visuals, result):

@@ -25,7 +25,7 @@ GAME_EXE_NAMES = {
 # Window-title keywords used only when exe path cannot be queried (e.g., an
 # elevated game process blocking OpenProcess).
 GAME_TITLE_KEYWORDS = {
-    "cs2": ("counter-strike 2", "counter-strike: 2", "反恐精英"),
+    "cs2": ("counter-strike 2", "counter-strike: 2", "counter-strike", "反恐精英"),
     "ow2": ("overwatch", "守望先锋"),
 }
 
@@ -161,10 +161,30 @@ def match_game_from_window(title: str, exe: str) -> Optional[str]:
     return None
 
 
+def detect_foreground_game_state() -> tuple[Optional[str], bool]:
+    """Return ``(game_id, is_own_window)`` for the current foreground window."""
+    if platform.system() == "Windows":
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetForegroundWindow.restype = wintypes.HWND
+            user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+            user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+            hwnd = user32.GetForegroundWindow()
+            if hwnd:
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value == os.getpid():
+                    return None, True
+        except Exception:
+            pass
+    title, exe = _window_title_and_exe()
+    return match_game_from_window(title, exe), False
+
+
 def detect_foreground_game() -> Optional[str]:
     """Return ``"cs2"`` / ``"ow2"`` when the foreground window matches."""
-    title, exe = _window_title_and_exe()
-    return match_game_from_window(title, exe)
+    game, _ = detect_foreground_game_state()
+    return game
 
 
 def resolve_profile(cfg: Any, detected_game: Optional[str] = None) -> str:

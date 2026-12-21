@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 from typing import Mapping, Optional
 
-from logic.aim_engine import AimParameters
+from logic.aim_engine import AimParameters, normalize_lock_strength
 from logic.game_profiles import profile_overrides, resolve_profile
 
 
@@ -66,6 +66,11 @@ def build_parameters(
     height = int(_num({"v": monitor_height}, "v", 0.0)) or int(_num({"v": getattr(cfg, "monitor_height", 0)}, "v", 0.0)) or 1080
     cap_w = int(_num({"v": capture_width}, "v", 0.0)) or int(_num({"v": getattr(cfg, "detection_window_width", 320)}, "v", 320.0))
     cap_h = int(_num({"v": capture_height}, "v", 0.0)) or int(_num({"v": getattr(cfg, "detection_window_height", 320)}, "v", 320.0))
+    lock_strength = normalize_lock_strength(_num({"v": getattr(cfg, "aim_lock_strength", 0.50)}, "v", 0.50))
+    raw_max_counts = _num({"v": getattr(cfg, "aim_max_counts_per_frame", 0.0)}, "v", 0.0)
+    eff_max_counts = raw_max_counts
+    if raw_max_counts >= 25.0 and lock_strength > 0.75:
+        eff_max_counts = raw_max_counts * (1.0 + 3.0 * ((lock_strength - 0.75) / 0.25))
 
     params = AimParameters(
         mode=mode,
@@ -88,7 +93,7 @@ def build_parameters(
         smoothing=_num({"v": getattr(cfg, "aim_smoothing", 0.65)}, "v", 0.65),
         deadzone_counts=_num({"v": getattr(cfg, "aim_deadzone_counts", 0.75)}, "v", 0.75),
         deadzone_deg=_num({"v": getattr(cfg, "aim_deadzone_deg", 0.025)}, "v", 0.025),
-        max_counts_per_frame=_num({"v": getattr(cfg, "aim_max_counts_per_frame", 0.0)}, "v", 0.0),
+        max_counts_per_frame=eff_max_counts,
         input_lag_ms=_num({"v": getattr(cfg, "aim_input_lag_ms", 8.0)}, "v", 8.0),
         prediction_enabled=not _enabled({"v": getattr(cfg, "disable_prediction", False)}, "v", False),
         prediction_frames=_num({"v": getattr(cfg, "prediction_interval", 2.0)}, "v", 2.0),
@@ -102,6 +107,7 @@ def build_parameters(
         humanize=_enabled({"v": getattr(cfg, "aim_humanize", False)}, "v", False),
         reaction_delay_ms=_num({"v": getattr(cfg, "aim_reaction_delay_ms", 0.0)}, "v", 0.0),
         humanize_jitter=_num({"v": getattr(cfg, "aim_humanize_jitter", 0.15)}, "v", 0.15),
+        lock_strength=lock_strength,
     )
     return params.sanitized()
 

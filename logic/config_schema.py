@@ -69,10 +69,13 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
     ("Aim", "aim_target_lock_mode", "str", "sticky"),
     ("Aim", "aim_switch_delay_ms", "float", 120.0),
     ("Aim", "aim_switch_max_radius", "float", 0.35),
+    ("Aim", "aim_lock_strength", "float", 0.50),
+    ("Aim", "aim_lock_strength_beep", "bool", True),
     ("Aim", "aim_bone_mode", "str", "head_priority"),
     ("Aim", "aim_head_y_offset", "float", 0.06),
     ("Aim", "aim_head_fallback_y_offset", "float", 0.38),
     ("Aim", "aim_team_filter", "str", "auto"),
+    ("Aim", "aim_ignore_ally_occluded", "bool", True),
     ("Aim", "aim_filter_viewmodel", "bool", True),
     ("Aim", "aim_humanize", "bool", False),
     ("Aim", "aim_reaction_delay_ms", "float", 0.0),
@@ -83,6 +86,9 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
     ("Aim", "aim_visibility_iou", "float", 0.15),
 
     ("Hotkeys", "hotkey_targeting", "str", "RightMouseButton"),
+    ("Hotkeys", "hotkey_lock_track", "str", "CapsLock"),
+    ("Hotkeys", "hotkey_lock_strength", "str", "F5"),
+    ("Hotkeys", "hotkey_lock_strength_down", "str", "None"),
     ("Hotkeys", "hotkey_exit", "str", "F2"),
     ("Hotkeys", "hotkey_pause", "str", "F3"),
     ("Hotkeys", "hotkey_reload_config", "str", "F4"),
@@ -149,6 +155,7 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
     ("Debug window", "spawn_window_pos_y", "int", 100),
     ("Debug window", "debug_window_scale_percent", "int", 100),
     ("Debug window", "debug_window_screenshot_key", "str", "F12"),
+    ("Debug window", "diag_lock_track_log", "bool", True),
 ]
 
 

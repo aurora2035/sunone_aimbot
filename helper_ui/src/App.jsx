@@ -685,6 +685,8 @@ function App() {
           },
           { key: "aim_switch_delay_ms", label: "Post-kill switch delay (ms)", type: "number", step: 10, min: 0, max: 1000, advanced: true, help: "Cooldown before acquiring a new enemy after the locked target disappears." },
           { key: "aim_switch_max_radius", label: "Post-kill switch max radius", type: "number", step: 0.05, min: 0, max: 1, advanced: true, help: "Max normalized screen radius for auto-switching after a kill (0 disables)." },
+          { key: "aim_lock_strength", label: "Lock adhesion strength (0.10-1.00)", type: "number", step: 0.05, min: 0.10, max: 1.00, help: "0.25=Light, 0.50=Balanced, 0.75=Strong, 0.90=Sniper, 1.00=MAX Glue (tight head lock)." },
+          { key: "aim_lock_strength_beep", label: "Lock strength switch beep", type: "bool", advanced: true, help: "Play short audio pitch feedback when switching lock adhesion via hotkey." },
           {
             key: "aim_bone_mode",
             label: "Bone priority",
@@ -703,15 +705,17 @@ function App() {
             label: "Enemy / Ally visual filter",
             type: "select",
             options: [
-              { value: "auto", label: "Auto (OW2 outline / CS2 overhead)" },
+              { value: "auto", label: "Auto (OW2 / CS2 / Generic Ally)" },
               { value: "off", label: "Off" },
+              { value: "generic_ally", label: "Generic Filter Ally cyan/green tag" },
               { value: "ow2_enemy_red", label: "OW2 Enemy Red outline/bar" },
               { value: "ow2_enemy_purple", label: "OW2 Enemy Purple outline/bar" },
               { value: "ow2_enemy_yellow", label: "OW2 Enemy Yellow outline/bar" },
               { value: "cs2_ally_overhead", label: "CS2 Filter Ally overhead tag" }
             ],
-            help: "Pure-vision HSV filtering to reject friendly outlines or teammate overhead markers."
+            help: "Pure-vision HSV + temporal filtering to reject friendly outlines or teammate overhead markers."
           },
+          { key: "aim_ignore_ally_occluded", label: "Ignore ally-occluded enemies", type: "bool", advanced: true, help: "Suppresses enemy detections completely hidden behind a larger foreground teammate torso." },
           { key: "aim_filter_viewmodel", label: "Filter bottom weapon model", type: "bool", advanced: true, help: "Suppresses large headless boxes hugging the bottom corners (first-person gun)." },
           { key: "aim_humanize", label: "Humanize trajectory", type: "bool", advanced: true, help: "Adds subtle reaction onset delay and mild organic curvature." },
           { key: "aim_reaction_delay_ms", label: "Reaction delay (ms)", type: "number", step: 5, min: 0, max: 400, advanced: true, visible: !!config.aim_humanize, help: "Brief onset delay after switching targets when Humanize is enabled." },
@@ -720,6 +724,9 @@ function App() {
           { key: "monitor_height", label: "Monitor height override (0=auto)", type: "number", step: 1, min: 0, advanced: true, visible: config.aim_mode === "angular", help: "Override detected display height in pixels when using custom/stretched monitors." },
           { key: "body_y_offset", label: "Body Y offset", type: "number", step: 0.01, min: -0.99, max: 0.99, help: "Vertical target shift. Start with small values." },
           { key: "hotkey_targeting", label: "Targeting keys", type: "multiselect", options: hotkeyOptions, help: "Hold one of these keys to activate targeting." },
+          { key: "hotkey_lock_track", label: "Hold lock-track keys", type: "multiselect", options: hotkeyOptions, help: "Hold one of these keys (e.g. CapsLock) to auto-track and strictly lock onto the current enemy without switching; releases on key-up." },
+          { key: "hotkey_lock_strength", label: "Lock strength cycle/up keys", type: "multiselect", options: hotkeyOptions, help: "Press to cycle lock adhesion (25% -> 50% -> 75% -> 90% -> 100% MAX). Acts as Step-Up if a Step-Down key is configured." },
+          { key: "hotkey_lock_strength_down", label: "Lock strength step-down key (optional)", type: "select", options: hotkeyOptions, advanced: true, help: "Optional second hotkey to decrease lock strength (e.g. X1MouseButton down, X2MouseButton up)." },
           { key: "hotkey_exit", label: "Exit key", type: "select", options: hotkeyOptions },
           { key: "hotkey_pause", label: "Pause key", type: "select", options: hotkeyOptions },
           { key: "disable_prediction", label: "Disable prediction", type: "bool", help: "Turn off motion prediction for targets." },
@@ -796,7 +803,8 @@ function App() {
           { key: "spawn_window_pos_x", label: "Spawn X", type: "number", step: 1, advanced: true, visible: config.show_window },
           { key: "spawn_window_pos_y", label: "Spawn Y", type: "number", step: 1, advanced: true, visible: config.show_window },
           { key: "debug_window_scale_percent", label: "Scale percent", type: "number", step: 1, advanced: true, visible: config.show_window },
-          { key: "debug_window_screenshot_key", label: "Screenshot key", type: "select", options: hotkeyOptions, advanced: true, visible: config.show_window }
+          { key: "debug_window_screenshot_key", label: "Screenshot key", type: "select", options: hotkeyOptions, advanced: true, visible: config.show_window },
+          { key: "diag_lock_track_log", label: "Record lock-track logs & screenshots (logs/)", type: "checkbox", advanced: true }
         ]
       }
     ];

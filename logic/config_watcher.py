@@ -185,6 +185,17 @@ class Config:
             setattr(self, aliases.get(option, option), value)
 
         self.hotkey_targeting_list = [t.strip() for t in str(self.hotkey_targeting).split(",") if t.strip()]
+        self.hotkey_lock_track_list = [t.strip() for t in str(getattr(self, "hotkey_lock_track", "CapsLock")).split(",") if t.strip()]
+        self.hotkey_lock_strength_list = [
+            t.strip()
+            for t in str(getattr(self, "hotkey_lock_strength", "F5")).split(",")
+            if t.strip() and t.strip().lower() != "none"
+        ]
+        self.hotkey_lock_strength_down_list = [
+            t.strip()
+            for t in str(getattr(self, "hotkey_lock_strength_down", "None")).split(",")
+            if t.strip() and t.strip().lower() != "none"
+        ]
         self.debug_window_name = self.window_name
 
         # Normalise enum-like options.
@@ -209,7 +220,7 @@ class Config:
         if self.aim_bone_mode not in {"head_priority", "head_only", "upper_body"}:
             self.aim_bone_mode = "head_priority"
         self.aim_team_filter = str(getattr(self, "aim_team_filter", "auto")).strip().lower()
-        if self.aim_team_filter not in {"auto", "off", "ow2_enemy_red", "ow2_enemy_purple", "ow2_enemy_yellow", "cs2_ally_overhead"}:
+        if self.aim_team_filter not in {"auto", "off", "generic_ally", "ow2_enemy_red", "ow2_enemy_purple", "ow2_enemy_yellow", "cs2_ally_overhead"}:
             self.aim_team_filter = "auto"
         self.capture_publish_mode = str(self.capture_publish_mode).strip().lower()
         if self.capture_publish_mode not in {"latest", "queue"}:
@@ -217,8 +228,25 @@ class Config:
         self.makcu_line_ending = str(getattr(self, "makcu_line_ending", "auto")).strip().lower()
         if self.makcu_line_ending not in {"auto", "crlf", "cr", "lf"}:
             self.makcu_line_ending = "auto"
+        try:
+            self.aim_lock_strength = max(0.10, min(1.00, float(getattr(self, "aim_lock_strength", 0.50))))
+        except (TypeError, ValueError):
+            self.aim_lock_strength = 0.50
         if int(getattr(self, "makcu_baudrate", 4000000)) <= 0:
             self.makcu_baudrate = 4000000
+
+    def set_lock_strength_value(self, value: float, persist: bool = False) -> float:
+        try:
+            clamped = max(0.10, min(1.00, round(float(value), 2)))
+        except (TypeError, ValueError):
+            clamped = 0.50
+        self.aim_lock_strength = clamped
+        if not self.config.has_section("Aim"):
+            self.config.add_section("Aim")
+        self.config.set("Aim", "aim_lock_strength", f"{clamped:.2f}")
+        if persist:
+            self._save()
+        return clamped
 
     def _get_random_window_name(self) -> str:
         try:

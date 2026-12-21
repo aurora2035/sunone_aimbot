@@ -33,7 +33,7 @@ def perform_detection(model, image):
         conf=cfg.AI_conf,
         iou=0.50,
         device=cfg.AI_device,
-        max_det=20,
+        max_det=32,
         agnostic_nms=False,
         augment=False,
         vid_stride=1,
@@ -81,6 +81,7 @@ def init():
     from logic.frame_parser import frameParser
     from logic.hotkeys_watcher import hotkeys_watcher
     from logic.mouse import mouse
+    from logic.session_diag import session_diag
     from logic.shooting import shooting
 
     try:
@@ -94,55 +95,60 @@ def init():
     warmup_image, _ = capture.get_frame_with_time()
     mouse.refresh_monitor_size()
     mouse.update_settings()
+    if getattr(cfg, "diag_lock_track_log", True):
+        session_diag.enable(base_dir="logs", cfg=cfg, capture=capture, mouse=mouse)
     warmup(model, warmup_image)
 
     last_log = time.perf_counter()
     frames = 0
     infer_ms_total = 0.0
-    while True:
-        image, frame_time = capture.get_frame_with_time()
-        if image is None:
-            continue
+    try:
+        while True:
+            image, frame_time = capture.get_frame_with_time()
+            if image is None:
+                continue
 
-        raw_image = image
-        if cfg.circle_capture:
-            image = capture.convert_to_circle(raw_image)
+            raw_image = image
+            if cfg.circle_capture:
+                image = capture.convert_to_circle(raw_image)
 
-        if hotkeys_watcher.app_pause != 0:
-            visuals.clear()
-            shooting.submit(False, False)
-            mouse.notify_no_target(frame_time, grace_ms=0.0)
+            if hotkeys_watcher.app_pause != 0:
+                visuals.clear()
+                shooting.submit(False, False)
+                mouse.notify_no_target(frame_time, grace_ms=0.0)
+                if cfg.show_window or cfg.show_overlay:
+                    visuals.submit_frame(image)
+                continue
+
+            infer_start = time.perf_counter()
+            result = perform_detection(model, image)
+            infer_done = time.perf_counter()
+
+            # Use the frame capture timestamp, not the post-inference time, so the
+            # controller's dt reflects the real spacing between observations.
+            frameParser.parse(
+                result,
+                timestamp=frame_time if frame_time is not None else infer_start,
+                image=raw_image,
+            )
+
             if cfg.show_window or cfg.show_overlay:
                 visuals.submit_frame(image)
-            continue
 
-        infer_start = time.perf_counter()
-        result = perform_detection(model, image)
-        infer_done = time.perf_counter()
-
-        # Use the frame capture timestamp, not the post-inference time, so the
-        # controller's dt reflects the real spacing between observations.
-        frameParser.parse(
-            result,
-            timestamp=frame_time if frame_time is not None else infer_start,
-            image=raw_image,
-        )
-
-        if cfg.show_window or cfg.show_overlay:
-            visuals.submit_frame(image)
-
-        frames += 1
-        infer_ms_total += (infer_done - infer_start) * 1000.0
-        now = time.perf_counter()
-        if now - last_log >= 5.0:
-            elapsed = now - last_log
-            logger.info(
-                "[Runtime] loop_fps=%.1f capture_fps=%.1f infer_ms=%.2f",
-                frames / elapsed, capture.capture_fps_estimate(), infer_ms_total / max(frames, 1),
-            )
-            last_log = now
-            frames = 0
-            infer_ms_total = 0.0
+            frames += 1
+            infer_ms_total += (infer_done - infer_start) * 1000.0
+            now = time.perf_counter()
+            if now - last_log >= 5.0:
+                elapsed = now - last_log
+                logger.info(
+                    "[Runtime] loop_fps=%.1f capture_fps=%.1f infer_ms=%.2f",
+                    frames / elapsed, capture.capture_fps_estimate(), infer_ms_total / max(frames, 1),
+                )
+                last_log = now
+                frames = 0
+                infer_ms_total = 0.0
+    finally:
+        session_diag.stop(timeout=1.5)
 
 
 if __name__ == "__main__":

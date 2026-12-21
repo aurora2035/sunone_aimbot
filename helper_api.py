@@ -352,7 +352,7 @@ def _write_config(parser: configparser.ConfigParser) -> None:
         try:
             with tempfile.NamedTemporaryFile(
                 delete=False,
-                dir=PROJECT_DIR,
+                dir=CONFIG_PATH.parent,
                 encoding="utf-8",
                 mode="w",
                 suffix=".ini",
@@ -392,6 +392,20 @@ def _set_hotkey_targeting(parser: configparser.ConfigParser, value: Any) -> None
         _set_value(parser, "Hotkeys", "hotkey_targeting", str(value))
 
 
+def _set_hotkey_lock_track(parser: configparser.ConfigParser, value: Any) -> None:
+    if isinstance(value, list):
+        _set_value(parser, "Hotkeys", "hotkey_lock_track", ",".join(str(item) for item in value))
+    else:
+        _set_value(parser, "Hotkeys", "hotkey_lock_track", str(value))
+
+
+def _set_hotkey_lock_strength(parser: configparser.ConfigParser, value: Any) -> None:
+    if isinstance(value, list):
+        _set_value(parser, "Hotkeys", "hotkey_lock_strength", ",".join(str(item) for item in value) or "None")
+    else:
+        _set_value(parser, "Hotkeys", "hotkey_lock_strength", str(value))
+
+
 def _snapshot_config() -> dict[str, Any]:
     parser = _parser()
     config: dict[str, Any] = {}
@@ -407,6 +421,14 @@ def _snapshot_config() -> dict[str, Any]:
 
     raw_targeting = parser.get("Hotkeys", "hotkey_targeting", fallback="")
     config["hotkey_targeting"] = [item.strip() for item in raw_targeting.split(",") if item.strip()]
+    raw_lock_track = parser.get("Hotkeys", "hotkey_lock_track", fallback="CapsLock")
+    config["hotkey_lock_track"] = [item.strip() for item in raw_lock_track.split(",") if item.strip()]
+    raw_lock_strength = parser.get("Hotkeys", "hotkey_lock_strength", fallback="F5")
+    config["hotkey_lock_strength"] = [
+        item.strip()
+        for item in raw_lock_strength.split(",")
+        if item.strip() and item.strip().lower() != "none"
+    ]
     return config
 
 
@@ -423,6 +445,12 @@ def _save_config(values: dict[str, Any]) -> None:
         if "hotkey_targeting" in values:
             _set_hotkey_targeting(parser, values["hotkey_targeting"])
 
+        if "hotkey_lock_track" in values:
+            _set_hotkey_lock_track(parser, values["hotkey_lock_track"])
+
+        if "hotkey_lock_strength" in values:
+            _set_hotkey_lock_strength(parser, values["hotkey_lock_strength"])
+
         _write_config(parser)
 
 
@@ -433,6 +461,10 @@ def _save_config_field(key: str, value: Any) -> None:
             _set_capture_method(parser, value)
         elif key == "hotkey_targeting":
             _set_hotkey_targeting(parser, value)
+        elif key == "hotkey_lock_track":
+            _set_hotkey_lock_track(parser, value)
+        elif key == "hotkey_lock_strength":
+            _set_hotkey_lock_strength(parser, value)
         elif key in FIELD_MAP:
             section, option, value_type, _ = FIELD_MAP[key]
             _set_value(parser, section, option, _coerce_value(value, value_type))

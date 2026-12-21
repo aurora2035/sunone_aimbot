@@ -13,7 +13,7 @@ import numpy as np
 
 from logic.game_profiles import resolve_team_filter
 from logic.target_selector import Candidate, SelectorConfig, TargetSelector
-from logic.team_filter import filter_ally_and_viewmodel_indices
+from logic.team_filter import AllyMemory, filter_ally_and_viewmodel_with_reasons
 from logic.tracking import SimpleTracker
 
 
@@ -24,6 +24,8 @@ class FrameResult:
     classes: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.int64))
     confidences: np.ndarray = field(default_factory=lambda: np.zeros((0,), dtype=np.float32))
     track_ids: list[Optional[int]] = field(default_factory=list)
+    suppressed_boxes: np.ndarray = field(default_factory=lambda: np.zeros((0, 4), dtype=np.float32))
+    suppressed_reasons: list[str] = field(default_factory=list)
 
 
 def selector_config_from_cfg(cfg: Any, center_x: float, center_y: float, capture_w: int, capture_h: int) -> SelectorConfig:
@@ -48,6 +50,7 @@ def selector_config_from_cfg(cfg: Any, center_x: float, center_y: float, capture
         switch_delay_ms=float(getattr(cfg, "aim_switch_delay_ms", 120.0)),
         switch_max_radius=float(getattr(cfg, "aim_switch_max_radius", 0.35)),
         lost_grace_ms=float(getattr(cfg, "aim_lost_grace_ms", 80.0)),
+        lock_strength=float(getattr(cfg, "aim_lock_strength", 0.50)),
     )
 
 
@@ -55,6 +58,7 @@ class AimPipeline:
     def __init__(self, tracker: Optional[SimpleTracker] = None):
         self.tracker = tracker or SimpleTracker()
         self.selector = TargetSelector()
+        self.ally_memory = AllyMemory()
         self.track_ids: list[Optional[int]] = []
         self.last_result: Optional[FrameResult] = None
         self._fallback_track_id: int = -1
@@ -63,6 +67,7 @@ class AimPipeline:
     def reset(self) -> None:
         self.tracker.reset()
         self.selector.reset()
+        self.ally_memory.reset()
         self.track_ids = []
         self._fallback_track_id = -1
         self._last_fallback_pos = None
@@ -81,6 +86,8 @@ class AimPipeline:
         aim_active: bool = False,
         image_bgr: Optional[np.ndarray] = None,
         detected_game: Optional[str] = None,
+        strict_lock: bool = False,
+        cam_shift_px: tuple[float, float] = (0.0, 0.0),
     ) -> FrameResult:
         boxes = np.asarray(boxes_xyxy, dtype=np.float32).reshape(-1, 4)
         cls = np.asarray(classes, dtype=np.int64).reshape(-1)
@@ -90,16 +97,28 @@ class AimPipeline:
 
         team_mode = resolve_team_filter(cfg, detected_game)
         filter_vm = bool(getattr(cfg, "aim_filter_viewmodel", True))
+        ignore_occluded = bool(getattr(cfg, "aim_ignore_ally_occluded", True))
+        if team_mode == "off":
+            self.ally_memory.reset()
+
+        suppressed_boxes = np.zeros((0, 4), dtype=np.float32)
+        suppressed_reasons: list[str] = []
         if len(boxes) > 0 and (image_bgr is not None) and (team_mode != "off" or filter_vm):
-            suppressed = filter_ally_and_viewmodel_indices(
+            suppressed_map = filter_ally_and_viewmodel_with_reasons(
                 boxes,
                 cls,
                 image_bgr,
                 mode=team_mode,
                 filter_viewmodel=filter_vm,
+                ignore_ally_occluded=ignore_occluded,
+                memory=self.ally_memory if team_mode != "off" else None,
+                now=timestamp,
             )
-            if suppressed:
-                keep = [i for i in range(len(boxes)) if i not in suppressed]
+            if suppressed_map:
+                sup_indices = sorted(suppressed_map)
+                suppressed_boxes = boxes[np.asarray(sup_indices, dtype=np.int64)]
+                suppressed_reasons = [suppressed_map[i] for i in sup_indices]
+                keep = [i for i in range(len(boxes)) if i not in suppressed_map]
                 if keep:
                     keep_idx = np.asarray(keep, dtype=np.int64)
                     boxes = boxes[keep_idx]
@@ -118,7 +137,7 @@ class AimPipeline:
 
         use_tracker = not bool(getattr(cfg, "disable_tracker", False))
         if use_tracker:
-            track_ids = self.tracker.update(boxes, cls.tolist(), conf.tolist(), timestamp)
+            track_ids = self.tracker.update(boxes, cls.tolist(), conf.tolist(), timestamp, cam_shift_px=cam_shift_px)
             hits_list = getattr(self.tracker, "last_hits", [1] * n)
         else:
             track_ids = [None] * n
@@ -144,7 +163,9 @@ class AimPipeline:
             )
 
         self.selector.update_config(selector_config_from_cfg(cfg, center_x, center_y, capture_w, capture_h))
-        target = self.selector.select(candidates, now=timestamp, aim_active=aim_active)
+        target = self.selector.select(
+            candidates, now=timestamp, aim_active=aim_active, strict_lock=strict_lock, cam_shift_px=cam_shift_px
+        )
         if target is None:
             self._last_fallback_pos = None
         elif target.track_id is None and not bool(getattr(cfg, "aim_tracker_required", False)):
@@ -155,7 +176,7 @@ class AimPipeline:
                 px, py = self._last_fallback_pos
                 if float(np.hypot(tx - px, ty - py)) > gate:
                     self._fallback_track_id -= 1
-            target.track_id = self._fallback_track_id
+            target.track_id = target.lock_id if target.lock_id is not None else self._fallback_track_id
             self._last_fallback_pos = (tx, ty)
 
         result = FrameResult(
@@ -164,6 +185,8 @@ class AimPipeline:
             classes=cls,
             confidences=conf,
             track_ids=track_ids,
+            suppressed_boxes=suppressed_boxes,
+            suppressed_reasons=suppressed_reasons,
         )
         self.last_result = result
         return result

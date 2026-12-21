@@ -1,14 +1,19 @@
-"""Pure-NumPy runtime visual team & viewmodel filter.
+"""Pure-NumPy runtime visual team, occlusion & viewmodel filter.
 
 YOLO weights in ``models/sunxds_0.8.0.pt`` detect ``player`` and ``head`` classes
 without distinguishing enemies from allies.  This module inspects lightweight
-overhead / border pixel strips in the raw BGR frame to suppress teammates and
-obvious first-person weapon viewmodels when pure vision needs team awareness.
+overhead / interior HUD / border pixel strips in the raw BGR frame, links heads
+to their best-owning body, removes nested split-box fragments on teammates,
+tracks short-term spatio-temporal teammate memory across 1-frame icon/nameplate
+flickers, and suppresses enemies that are completely physically blocked behind a
+foreground ally torso so teammates do not interfere with detection or aiming.
 """
 
 from __future__ import annotations
 
-from typing import Iterable, Optional, Sequence
+from dataclasses import dataclass
+import time
+from typing import Optional, Sequence
 
 import numpy as np
 
@@ -16,6 +21,7 @@ import numpy as np
 SUPPORTED_TEAM_FILTERS = {
     "auto",
     "off",
+    "generic_ally",
     "ow2_enemy_red",
     "ow2_enemy_purple",
     "ow2_enemy_yellow",
@@ -33,7 +39,7 @@ def resolve_team_filter_mode(mode: str, detected_game: Optional[str]) -> str:
             return "ow2_enemy_red"
         if game == "cs2":
             return "cs2_ally_overhead"
-        return "off"
+        return "generic_ally"
     return norm
 
 
@@ -81,16 +87,44 @@ def _count_enemy_ally_pixels(bgr: np.ndarray, mode: str) -> tuple[int, int]:
         enemy_mask = vivid & (hue >= 265.0) & (hue <= 338.0) & (r >= g + 22) & (b >= g + 22)
     elif mode == "ow2_enemy_yellow":
         enemy_mask = vivid & (hue >= 36.0) & (hue <= 68.0) & (r >= b + 40) & (g >= b + 35)
-    else:  # ow2_enemy_red
+    else:  # ow2_enemy_red / generic_ally / cs2
         enemy_mask = vivid & ((hue <= 20.0) | (hue >= 336.0)) & (r >= g + 35) & (r >= b + 35)
 
-    # Overwatch friendly outline & nameplates are bright cyan/sky-blue.
-    ally_mask = vivid & (hue >= 172.0) & (hue <= 242.0) & (b >= r + 24)
+    # Friendly outline & nameplates are bright cyan / sky-blue.
+    ally_mask = vivid & (hue >= 170.0) & (hue <= 242.0) & (b >= r + 24)
     return int(np.count_nonzero(enemy_mask)), int(np.count_nonzero(ally_mask))
 
 
+def _count_cs2_ally_strip(roi: np.ndarray, high_purity_only: bool = False) -> tuple[int, int]:
+    """Count CS2 ally cyan/teal/bright-green HUD pixels vs red enemy/crosshair tint."""
+    if roi.size == 0:
+        return 0, 0
+    hue, maxc, diff = _bgr_to_hsv_masks(roi)
+    b = roi[..., 0].astype(np.int16, copy=False)
+    g = roi[..., 1].astype(np.int16, copy=False)
+    r = roi[..., 2].astype(np.int16, copy=False)
+
+    vivid = (maxc >= 105.0) & (diff >= 42.0) & (diff >= 0.32 * np.maximum(maxc, 1.0))
+    if not np.any(vivid):
+        return 0, 0
+
+    # Strict neon green protects against natural green foliage / map walls.
+    vivid_green = (maxc >= 125.0) & (diff >= 56.0) & (diff >= 0.42 * np.maximum(maxc, 1.0))
+    if high_purity_only:
+        vivid_cyan = (maxc >= 125.0) & (diff >= 52.0) & (diff >= 0.38 * np.maximum(maxc, 1.0))
+        vivid_green = (maxc >= 140.0) & (diff >= 68.0) & (diff >= 0.48 * np.maximum(maxc, 1.0))
+    else:
+        vivid_cyan = vivid
+
+    cyan_blue = vivid_cyan & (hue >= 142.0) & (hue <= 232.0) & ((b >= r + 18) | (g >= r + 24))
+    bright_green = vivid_green & (hue >= 98.0) & (hue < 142.0) & (g >= r + 36) & (g >= b + 20)
+    ally_mask = cyan_blue | bright_green
+    red_mask = vivid & ((hue <= 18.0) | (hue >= 340.0)) & (r >= g + 35) & (r >= b + 35)
+    return int(np.count_nonzero(ally_mask)), int(np.count_nonzero(red_mask))
+
+
 def _is_cs2_ally_overhead(image_bgr: np.ndarray, box_xyxy: Sequence[float]) -> bool:
-    """Detect CS2 cyan/green overhead teammate chevron & nameplate above a body."""
+    """Detect CS2 cyan/teal/green overhead teammate chevron & chest-HUD markers."""
     img_h, img_w = image_bgr.shape[:2]
     x1, y1, x2, y2 = (float(v) for v in box_xyxy)
     bw = max(1.0, x2 - x1)
@@ -100,33 +134,39 @@ def _is_cs2_ally_overhead(image_bgr: np.ndarray, box_xyxy: Sequence[float]) -> b
     half_w = max(10.0, 0.34 * bw)
     sx1 = max(0, int(round(cx - half_w)))
     sx2 = min(img_w, int(round(cx + half_w)))
-    sy1 = max(0, int(round(y1 - max(12.0, 0.42 * bh))))
-    sy2 = min(img_h, int(round(y1 + max(4.0, 0.10 * bh))))
-    if sx2 - sx1 < 4 or sy2 - sy1 < 4:
-        return False
+    sy1 = max(0, int(round(y1 - max(12.0, 0.45 * bh))))
+    sy2 = min(img_h, int(round(y1 + max(4.0, 0.12 * bh))))
 
-    roi = image_bgr[sy1:sy2, sx1:sx2]
-    hue, maxc, diff = _bgr_to_hsv_masks(roi)
-    b = roi[..., 0].astype(np.int16, copy=False)
-    g = roi[..., 1].astype(np.int16, copy=False)
-    r = roi[..., 2].astype(np.int16, copy=False)
+    min_px = 3 if bh < 65.0 else (5 if bh < 110.0 else 7)
+    above_ratio = 0.0
 
-    vivid = (maxc >= 105.0) & (diff >= 42.0) & (diff >= 0.32 * np.maximum(maxc, 1.0))
-    # CS2 teammate triangles range from teal/greenish-cyan (145) to bright cyan-blue (225).
-    ally_mask = vivid & (hue >= 145.0) & (hue <= 228.0) & ((b >= r + 18) | (g >= r + 24))
-    ally_count = int(np.count_nonzero(ally_mask))
-    total = int(roi.shape[0] * roi.shape[1])
-    if ally_count < 8 or total <= 0:
-        return False
+    if sx2 - sx1 >= 4 and sy2 - sy1 >= 4:
+        roi = image_bgr[sy1:sy2, sx1:sx2]
+        ally_count, red_count = _count_cs2_ally_strip(roi, high_purity_only=False)
+        total = int(roi.shape[0] * roi.shape[1])
+        if total > 0:
+            above_ratio = ally_count / float(total)
+            if ally_count >= min_px:
+                # Guard against uniform sky/green backdrop filling the entire overhead strip.
+                if above_ratio <= 0.58 and ally_count >= max(min_px, red_count * 2):
+                    return True
 
-    ratio = ally_count / float(total)
-    # Guard against uniformly colored blue sky filling the entire strip.
-    if ratio > 0.65:
-        return False
-    # Red crosshair/killfeed tint shouldn't override a clear ally tag.
-    red_mask = vivid & ((hue <= 18.0) | (hue >= 340.0)) & (r >= g + 35) & (r >= b + 35)
-    red_count = int(np.count_nonzero(red_mask))
-    return ally_count >= max(8, red_count * 2)
+    # Only fall back to upper-interior chest HUD when the overhead zone above y1 is clipped
+    # at the top capture edge (and never when a sky/backdrop already filled the overhead strip).
+    ix1 = max(0, int(round(cx - max(8.0, 0.28 * bw))))
+    ix2 = min(img_w, int(round(cx + max(8.0, 0.28 * bw))))
+    iy1 = max(0, int(round(y1)))
+    iy2 = min(img_h, int(round(y1 + max(8.0, 0.30 * bh))))
+    if y1 <= 12.0 and above_ratio <= 0.45 and ix2 - ix1 >= 6 and iy2 - iy1 >= 6:
+        in_roi = image_bgr[iy1:iy2, ix1:ix2]
+        in_ally, in_red = _count_cs2_ally_strip(in_roi, high_purity_only=True)
+        in_total = int(in_roi.shape[0] * in_roi.shape[1])
+        if in_ally >= max(min_px + 1, 5) and in_total > 0:
+            in_ratio = in_ally / float(in_total)
+            if in_ratio <= 0.38 and in_ally >= max(5, in_red * 2):
+                return True
+
+    return False
 
 
 def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str) -> str:
@@ -141,35 +181,58 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
     iy1 = max(0, int(round(y1 - 3)))
     iy2 = min(img_h, int(round(y2 + 3)))
 
-    enemy_total = 0
-    ally_total = 0
+    e_oh = 0
+    a_oh = 0
+    oh_area = 0
 
-    # 1. Overhead healthbar + nameplate band (strongest & cleanest signal).
-    oh_y1 = max(0, int(round(y1 - max(10.0, 0.34 * bh))))
-    oh_y2 = min(img_h, int(round(y1 + max(2.0, 0.04 * bh))))
+    # 1. Overhead healthbar + nameplate band (authoritative signal).
+    oh_y1 = max(0, int(round(y1 - max(10.0, 0.36 * bh))))
+    oh_y2 = min(img_h, int(round(y1 + max(3.0, 0.05 * bh))))
     if ix2 > ix1 and oh_y2 > oh_y1:
-        e_oh, a_oh = _count_enemy_ally_pixels(image_bgr[oh_y1:oh_y2, ix1:ix2], mode)
-        enemy_total += e_oh * 2
-        ally_total += a_oh * 2
+        oh_slice = image_bgr[oh_y1:oh_y2, ix1:ix2]
+        e_oh, a_oh = _count_enemy_ally_pixels(oh_slice, mode)
+        oh_area = int(oh_slice.shape[0] * oh_slice.shape[1])
 
     # 2. Outer perimeter strips of the bounding box (outlines without center clothing).
+    e_edge = 0
+    a_edge = 0
     pad_x = max(3, min(14, int(round(0.16 * bw))))
     pad_y = max(3, min(14, int(round(0.12 * bh))))
     if ix2 - ix1 > 6 and iy2 - iy1 > 6:
-        strips = (
+        strips = [
             image_bgr[iy1:min(iy2, iy1 + pad_y), ix1:ix2],
             image_bgr[max(iy1, iy2 - pad_y):iy2, ix1:ix2],
             image_bgr[iy1:iy2, ix1:min(ix2, ix1 + pad_x)],
             image_bgr[iy1:iy2, max(ix1, ix2 - pad_x):ix2],
-        )
+        ]
+        # When top edge is clipped by capture boundary, sample upper shoulder edges too.
+        if y1 <= 8.0 and (iy2 - iy1) > 16:
+            sh_y2 = min(iy2, iy1 + max(8, int(round(0.45 * bh))))
+            strips.append(image_bgr[iy1:sh_y2, ix1:min(ix2, ix1 + max(pad_x + 2, int(round(0.22 * bw))))])
+            strips.append(image_bgr[iy1:sh_y2, max(ix1, ix2 - max(pad_x + 2, int(round(0.22 * bw)))):ix2])
         for strip in strips:
             e_s, a_s = _count_enemy_ally_pixels(strip, mode)
-            enemy_total += e_s
-            ally_total += a_s
+            e_edge += e_s
+            a_edge += a_s
 
-    if enemy_total >= max(5, int(ally_total * 1.4)):
+    min_oh_ally = 4 if bh < 65.0 else 6
+    min_oh_enemy = 4 if bh < 65.0 else 5
+
+    # Suppress false positive cyan sky filling almost the entire overhead ROI with zero edge outline.
+    if oh_area > 0 and (a_oh / float(oh_area)) > 0.72 and a_edge < 4:
+        a_oh = 0
+
+    if e_oh >= min_oh_enemy and e_oh >= max(4, int(a_oh * 1.5)) and a_edge <= max(10, e_oh * 2):
         return "enemy"
-    if ally_total >= max(8, int(enemy_total * 2.2)) and enemy_total <= 4:
+    if a_oh >= min_oh_ally and a_oh >= max(4, int(e_oh * 1.8)) and e_edge <= max(12, a_oh * 2):
+        return "ally"
+
+    enemy_total = e_oh * 3 + e_edge
+    ally_total = a_oh * 3 + a_edge
+
+    if enemy_total >= max(6, int(ally_total * 1.45)):
+        return "enemy"
+    if ally_total >= max(8 if bh < 65.0 else 10, int(enemy_total * 1.85)):
         return "ally"
     return "unknown"
 
@@ -186,26 +249,88 @@ def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float
     oh_y1 = max(0, int(round(hy1 - max(14.0, 2.6 * hh))))
     oh_y2 = min(img_h, int(round(hy1 + max(3.0, 0.25 * hh))))
 
-    enemy_total = 0
-    ally_total = 0
+    e_oh = 0
+    a_oh = 0
+    oh_area = 0
     if ix2 > ix1 and oh_y2 > oh_y1:
-        e_oh, a_oh = _count_enemy_ally_pixels(image_bgr[oh_y1:oh_y2, ix1:ix2], mode)
-        enemy_total += e_oh * 2
-        ally_total += a_oh * 2
+        oh_slice = image_bgr[oh_y1:oh_y2, ix1:ix2]
+        e_oh, a_oh = _count_enemy_ally_pixels(oh_slice, mode)
+        oh_area = int(oh_slice.shape[0] * oh_slice.shape[1])
 
+    e_halo = 0
+    a_halo = 0
     bx1 = max(0, int(round(hx1 - 4)))
     bx2 = min(img_w, int(round(hx2 + 4)))
     by1 = max(0, int(round(hy1 - 4)))
     by2 = min(img_h, int(round(hy2 + 4)))
     if bx2 > bx1 and by2 > by1:
-        e_h, a_h = _count_enemy_ally_pixels(image_bgr[by1:by2, bx1:bx2], mode)
-        enemy_total += e_h
-        ally_total += a_h
+        e_halo, a_halo = _count_enemy_ally_pixels(image_bgr[by1:by2, bx1:bx2], mode)
 
-    if enemy_total >= max(5, int(ally_total * 1.4)):
+    if oh_area > 0 and (a_oh / float(oh_area)) > 0.72 and a_halo < 3:
+        a_oh = 0
+
+    if e_oh >= 4 and e_oh >= max(4, int(a_oh * 1.5)):
         return "enemy"
-    if ally_total >= max(8, int(enemy_total * 2.2)) and enemy_total <= 4:
+    if a_oh >= 4 and a_oh >= max(4, int(e_oh * 1.8)) and e_halo <= max(8, a_oh * 2):
         return "ally"
+
+    enemy_total = e_oh * 3 + e_halo
+    ally_total = a_oh * 3 + a_halo
+
+    if enemy_total >= max(5, int(ally_total * 1.45)):
+        return "enemy"
+    if ally_total >= max(7, int(enemy_total * 1.85)):
+        return "ally"
+    return "unknown"
+
+
+def _classify_generic_player_box(image_bgr: np.ndarray, box_xyxy: Sequence[float]) -> str:
+    """High-precision generic ally classifier when game profile is uncalibrated."""
+    if _is_cs2_ally_overhead(image_bgr, box_xyxy):
+        return "ally"
+    res = classify_ow2_box(image_bgr, box_xyxy, "ow2_enemy_red")
+    return res
+
+
+def _classify_generic_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float]) -> str:
+    hx1, hy1, hx2, hy2 = (float(v) for v in head_xyxy)
+    hw = max(1.0, hx2 - hx1)
+    hh = max(1.0, hy2 - hy1)
+    hcx = 0.5 * (hx1 + hx2)
+    est_w = max(hw * 2.2, hh * 2.0)
+    est_h = hh * 5.0
+    pseudo_body = (hcx - est_w * 0.5, hy1, hcx + est_w * 0.5, hy1 + est_h)
+    if _is_cs2_ally_overhead(image_bgr, pseudo_body):
+        return "ally"
+    return _classify_ow2_isolated_head(image_bgr, head_xyxy, "ow2_enemy_red")
+
+
+def classify_player_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str) -> str:
+    """Return ``'ally'``, ``'enemy'``, or ``'unknown'`` for a body box."""
+    if mode == "cs2_ally_overhead":
+        return "ally" if _is_cs2_ally_overhead(image_bgr, box_xyxy) else "unknown"
+    if mode in {"ow2_enemy_red", "ow2_enemy_purple", "ow2_enemy_yellow"}:
+        return classify_ow2_box(image_bgr, box_xyxy, mode)
+    if mode == "generic_ally":
+        return _classify_generic_player_box(image_bgr, box_xyxy)
+    return "unknown"
+
+
+def classify_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float], mode: str) -> str:
+    """Return ``'ally'``, ``'enemy'``, or ``'unknown'`` for a standalone head box."""
+    hx1, hy1, hx2, hy2 = (float(v) for v in head_xyxy)
+    hw = max(1.0, hx2 - hx1)
+    hh = max(1.0, hy2 - hy1)
+    hcx = 0.5 * (hx1 + hx2)
+    if mode == "cs2_ally_overhead":
+        est_w = max(hw * 2.2, hh * 2.0)
+        est_h = hh * 5.0
+        pseudo_body = (hcx - est_w * 0.5, hy1, hcx + est_w * 0.5, hy1 + est_h)
+        return "ally" if _is_cs2_ally_overhead(image_bgr, pseudo_body) else "unknown"
+    if mode in {"ow2_enemy_red", "ow2_enemy_purple", "ow2_enemy_yellow"}:
+        return _classify_ow2_isolated_head(image_bgr, head_xyxy, mode)
+    if mode == "generic_ally":
+        return _classify_generic_isolated_head(image_bgr, head_xyxy)
     return "unknown"
 
 
@@ -234,7 +359,199 @@ def is_likely_viewmodel(
     return wide_weapon or flat_gun or corner_gun
 
 
-def filter_ally_and_viewmodel_indices(
+def _box_area(box: Sequence[float]) -> float:
+    return max(0.0, float(box[2]) - float(box[0])) * max(0.0, float(box[3]) - float(box[1]))
+
+
+def _box_inter_area(a: Sequence[float], b: Sequence[float]) -> float:
+    ix1 = max(float(a[0]), float(b[0]))
+    iy1 = max(float(a[1]), float(b[1]))
+    ix2 = min(float(a[2]), float(b[2]))
+    iy2 = min(float(a[3]), float(b[3]))
+    return max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+
+
+def _box_iou(a: Sequence[float], b: Sequence[float]) -> float:
+    inter = _box_inter_area(a, b)
+    if inter <= 0.0:
+        return 0.0
+    union = _box_area(a) + _box_area(b) - inter
+    return inter / union if union > 0.0 else 0.0
+
+
+def _head_to_body_fit(head_xyxy: Sequence[float], body_xyxy: Sequence[float]) -> float:
+    """Return fit score (> 0) if ``head_xyxy`` belongs to ``body_xyxy``, else -1."""
+    hx1, hy1, hx2, hy2 = (float(v) for v in head_xyxy)
+    bx1, by1, bx2, by2 = (float(v) for v in body_xyxy)
+    bw = max(1e-6, bx2 - bx1)
+    bh = max(1e-6, by2 - by1)
+    hh = max(1e-6, hy2 - hy1)
+    hcx = 0.5 * (hx1 + hx2)
+    hcy = 0.5 * (hy1 + hy2)
+    bcx = 0.5 * (bx1 + bx2)
+
+    upper_tol = max(0.18 * bh, 0.75 * hh)
+    horiz_ok = (bx1 - 0.15 * bw) <= hcx <= (bx2 + 0.15 * bw)
+    vert_ok = (by1 - upper_tol) <= hcy <= (by1 + 0.55 * bh) and hy2 >= (by1 - max(8.0, 0.25 * hh))
+    inter = _box_inter_area(head_xyxy, body_xyxy)
+    overlap_ok = inter > 0.0 and hcy <= by1 + 0.55 * bh
+    if not (horiz_ok and (vert_ok or overlap_ok)):
+        return -1.0
+    head_area = max(1e-6, (hx2 - hx1) * hh)
+    cov = inter / head_area
+    center_dist = abs(hcx - bcx) / bw
+    return cov * 2.0 + _box_iou(head_xyxy, body_xyxy) + max(0.0, 1.0 - center_dist)
+
+
+@dataclass
+class _AllyTrack:
+    xyxy: np.ndarray
+    last_time: float
+    confirmed_at: float
+    vx_px: float = 0.0
+    vy_px: float = 0.0
+    hits: int = 1
+    is_head_only: bool = False
+
+
+class AllyMemory:
+    """Short-lived spatio-temporal teammate memory.
+
+    When an ally's overhead marker blinks out for a few frames (smoke, muzzle
+    flash, top-border clipping), this keeps suppressing that moving silhouette
+    using constant-velocity box prediction, while strictly preventing zombie
+    zones: only direct visual confirmation extends ``confirmed_at``, and any
+    clear enemy color detection at that location evicts the zone immediately.
+    """
+
+    def __init__(self, single_ttl_s: float = 0.20, confirmed_ttl_s: float = 0.38):
+        self.single_ttl_s = float(single_ttl_s)
+        self.confirmed_ttl_s = float(confirmed_ttl_s)
+        self._tracks: list[_AllyTrack] = []
+
+    def reset(self) -> None:
+        self._tracks.clear()
+
+    def _prune(self, now: float) -> None:
+        kept: list[_AllyTrack] = []
+        for t in self._tracks:
+            ttl = self.confirmed_ttl_s if t.hits >= 2 else self.single_ttl_s
+            if 0.0 <= (now - t.confirmed_at) <= ttl:
+                kept.append(t)
+        self._tracks = kept
+
+    @staticmethod
+    def _predict_box(track: _AllyTrack, now: float) -> np.ndarray:
+        dt = max(0.0, min(0.18, now - track.last_time))
+        if dt <= 0.0 or (track.vx_px == 0.0 and track.vy_px == 0.0):
+            return track.xyxy
+        w = max(1.0, float(track.xyxy[2] - track.xyxy[0]))
+        h = max(1.0, float(track.xyxy[3] - track.xyxy[1]))
+        max_shift = max(24.0, max(w, h) * 1.1)
+        dx = max(-max_shift, min(max_shift, track.vx_px * dt))
+        dy = max(-max_shift, min(max_shift, track.vy_px * dt))
+        return np.array(
+            [track.xyxy[0] + dx, track.xyxy[1] + dy, track.xyxy[2] + dx, track.xyxy[3] + dy],
+            dtype=np.float32,
+        )
+
+    @staticmethod
+    def _matches_pair(box: Sequence[float], pred: np.ndarray, is_head_candidate: bool, track_head_only: bool) -> float:
+        bx1, by1, bx2, by2 = (float(v) for v in box)
+        px1, py1, px2, py2 = (float(v) for v in pred)
+        bw, bh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+        pw, ph = max(1.0, px2 - px1), max(1.0, py2 - py1)
+        bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+        pcx, pcy = 0.5 * (px1 + px2), 0.5 * (py1 + py2)
+
+        # Standalone head blinking above a tracked ally body.
+        if is_head_candidate and not track_head_only:
+            if (px1 - 0.15 * pw) <= bcx <= (px2 + 0.15 * pw) and (py1 - 0.25 * ph) <= bcy <= (py1 + 0.45 * ph):
+                if bw <= pw * 0.85 and bh <= ph * 0.60:
+                    return 0.85
+
+        area_b = bw * bh
+        area_p = pw * ph
+        ratio = area_b / max(area_p, 1.0)
+        if ratio < 0.42 or ratio > 2.35:
+            return -1.0
+
+        ov = _box_iou((bx1, by1, bx2, by2), pred)
+        if ov >= 0.30:
+            return 1.0 + ov
+
+        diag = max(24.0, max(pw, ph))
+        dist = float(np.hypot(bcx - pcx, bcy - pcy)) / diag
+        if dist <= 0.48:
+            return 0.50 + (0.48 - dist)
+        return -1.0
+
+    def evict_matching(self, box_xyxy: Sequence[float], now: float) -> None:
+        self._prune(now)
+        if not self._tracks:
+            return
+        kept: list[_AllyTrack] = []
+        for t in self._tracks:
+            pred = self._predict_box(t, now)
+            if self._matches_pair(box_xyxy, pred, False, t.is_head_only) < 0.0:
+                kept.append(t)
+        self._tracks = kept
+
+    def record_confirmed(self, box_xyxy: Sequence[float], now: float, is_head_only: bool = False) -> None:
+        self._prune(now)
+        arr = np.asarray(box_xyxy, dtype=np.float32)
+        best_idx = -1
+        best_score = -1.0
+        for idx, t in enumerate(self._tracks):
+            if t.is_head_only != is_head_only:
+                continue
+            pred = self._predict_box(t, now)
+            s = self._matches_pair(arr, pred, False, t.is_head_only)
+            if s > best_score:
+                best_score = s
+                best_idx = idx
+        if best_idx >= 0:
+            t = self._tracks[best_idx]
+            dt = max(1e-4, now - t.last_time)
+            if 0.001 <= dt <= 0.25:
+                old_cx = 0.5 * float(t.xyxy[0] + t.xyxy[2])
+                old_cy = 0.5 * float(t.xyxy[1] + t.xyxy[3])
+                new_cx = 0.5 * float(arr[0] + arr[2])
+                new_cy = 0.5 * float(arr[1] + arr[3])
+                t.vx_px += 0.45 * (((new_cx - old_cx) / dt) - t.vx_px)
+                t.vy_px += 0.45 * (((new_cy - old_cy) / dt) - t.vy_px)
+            t.xyxy = arr.copy()
+            t.last_time = now
+            t.confirmed_at = now
+            t.hits = min(t.hits + 1, 64)
+        else:
+            self._tracks.append(
+                _AllyTrack(xyxy=arr.copy(), last_time=now, confirmed_at=now, hits=1, is_head_only=is_head_only)
+            )
+
+    def matches(self, box_xyxy: Sequence[float], now: float, is_head_candidate: bool = False) -> bool:
+        self._prune(now)
+        if not self._tracks:
+            return False
+        best_idx = -1
+        best_score = -1.0
+        for idx, t in enumerate(self._tracks):
+            pred = self._predict_box(t, now)
+            s = self._matches_pair(box_xyxy, pred, is_head_candidate, t.is_head_only)
+            if s > best_score:
+                best_score = s
+                best_idx = idx
+        if best_idx >= 0:
+            # Update track pose smoothly without extending ``confirmed_at``.
+            t = self._tracks[best_idx]
+            if not (is_head_candidate and not t.is_head_only):
+                t.xyxy = np.asarray(box_xyxy, dtype=np.float32).copy()
+                t.last_time = now
+            return True
+        return False
+
+
+def filter_ally_and_viewmodel_with_reasons(
     boxes_xyxy: Sequence[Sequence[float]],
     classes: Sequence[int],
     image_bgr: Optional[np.ndarray],
@@ -242,17 +559,20 @@ def filter_ally_and_viewmodel_indices(
     player_class: int = 0,
     head_class: int = 1,
     filter_viewmodel: bool = True,
-) -> set[int]:
-    """Return detection indices that should be suppressed as allies or viewmodels.
+    ignore_ally_occluded: bool = True,
+    memory: Optional[AllyMemory] = None,
+    now: Optional[float] = None,
+) -> dict[int, str]:
+    """Return mapping ``{detection_index: reason}`` for suppressed detections.
 
-    When a ``player`` box is suppressed, any ``head`` box lying in its upper
-    region is suppressed alongside it so the aimbot never falls back to a
-    teammate's floating head box.
+    Reasons include ``"viewmodel"``, ``"ally"``, ``"ally_head"``, ``"ally_fragment"``,
+    ``"ally_memory"``, ``"ally_memory_head"``, and ``"ally_occluded"``.
     """
     n = len(boxes_xyxy)
     if n == 0:
-        return set()
+        return {}
 
+    ts = time.monotonic() if now is None else float(now)
     has_image = (
         image_bgr is not None
         and isinstance(image_bgr, np.ndarray)
@@ -263,70 +583,161 @@ def filter_ally_and_viewmodel_indices(
     )
     img_h, img_w = (image_bgr.shape[0], image_bgr.shape[1]) if has_image else (0, 0)
 
+    player_indices = [i for i in range(n) if int(classes[i]) == player_class]
     head_indices = [i for i in range(n) if int(classes[i]) == head_class]
-    suppressed: set[int] = set()
-    attached_all_heads: set[int] = set()
 
-    for i in range(n):
-        if int(classes[i]) != player_class:
+    # 1. Assign each head to at most one best-fitting player body so adjacent
+    #    allies and enemies never steal each other's heads.
+    head_owner: dict[int, int] = {}
+    owned_heads: dict[int, list[int]] = {i: [] for i in player_indices}
+    for hi in head_indices:
+        hb = boxes_xyxy[hi]
+        best_owner = -1
+        best_fit = -1.0
+        for pi in player_indices:
+            fit = _head_to_body_fit(hb, boxes_xyxy[pi])
+            if fit > best_fit:
+                best_fit = fit
+                best_owner = pi
+        if best_owner >= 0:
+            head_owner[hi] = best_owner
+            owned_heads[best_owner].append(hi)
+
+    reasons: dict[int, str] = {}
+    body_status: dict[int, str] = {}
+    confirmed_ally_bodies: list[Sequence[float]] = []
+
+    # 2. Classify each player body against viewmodel & visual team cues.
+    for pi in player_indices:
+        b = boxes_xyxy[pi]
+        if filter_viewmodel and has_image and is_likely_viewmodel(b, bool(owned_heads[pi]), img_w, img_h):
+            body_status[pi] = "viewmodel"
+            reasons[pi] = "viewmodel"
             continue
-        b = boxes_xyxy[i]
-        bx1, by1, bx2, by2 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
-        bw = max(1e-6, bx2 - bx1)
-        bh = max(1e-6, by2 - by1)
 
-        attached_heads: list[int] = []
-        for hi in head_indices:
-            hb = boxes_xyxy[hi]
-            hx1, hy1, hx2, hy2 = float(hb[0]), float(hb[1]), float(hb[2]), float(hb[3])
-            hcx = 0.5 * (hx1 + hx2)
-            hcy = 0.5 * (hy1 + hy2)
-            hh = max(1e-6, hy2 - hy1)
-            upper_tol = max(0.18 * bh, 0.75 * hh)
-            horiz_ok = (bx1 - 0.15 * bw) <= hcx <= (bx2 + 0.15 * bw)
-            vert_ok = (by1 - upper_tol) <= hcy <= (by1 + 0.55 * bh) and hy2 >= (by1 - max(8.0, 0.25 * hh))
-            inter_w = max(0.0, min(hx2, bx2) - max(hx1, bx1))
-            inter_h = max(0.0, min(hy2, by2) - max(hy1, by1))
-            overlap_ok = (inter_w * inter_h) > 0.0 and hcy <= by1 + 0.55 * bh
-            if horiz_ok and (vert_ok or overlap_ok):
-                attached_heads.append(hi)
-                attached_all_heads.add(hi)
+        if has_image and mode != "off":
+            status = classify_player_box(image_bgr, b, mode)
+        else:
+            status = "unknown"
+        body_status[pi] = status
+        if status == "ally":
+            reasons[pi] = "ally"
+            confirmed_ally_bodies.append(b)
+        elif status == "enemy" and memory is not None:
+            memory.evict_matching(b, ts)
 
-        is_suppressed = False
-        if filter_viewmodel and has_image and is_likely_viewmodel(b, bool(attached_heads), img_w, img_h):
-            is_suppressed = True
+    # 3. Record directly confirmed allies into spatio-temporal memory.
+    if memory is not None:
+        for pi in player_indices:
+            if body_status.get(pi) == "ally":
+                memory.record_confirmed(boxes_xyxy[pi], ts, is_head_only=False)
 
-        if not is_suppressed and has_image and mode != "off":
-            if mode == "cs2_ally_overhead":
-                if _is_cs2_ally_overhead(image_bgr, b):
-                    is_suppressed = True
-            elif mode in {"ow2_enemy_red", "ow2_enemy_purple", "ow2_enemy_yellow"}:
-                if classify_ow2_box(image_bgr, b, mode) == "ally":
-                    is_suppressed = True
+    # 4. Suppress nested body-split fragments lying inside a confirmed ally box,
+    #    and recover 1-frame icon dropouts via spatio-temporal AllyMemory.
+    ally_bodies_for_occ = list(confirmed_ally_bodies)
+    for pi in player_indices:
+        if pi in reasons or body_status.get(pi) != "unknown":
+            continue
+        b = boxes_xyxy[pi]
+        b_area = max(1e-6, _box_area(b))
+        is_frag = False
+        for ab in confirmed_ally_bodies:
+            if (_box_inter_area(b, ab) / b_area) >= 0.62:
+                is_frag = True
+                break
+        if is_frag:
+            reasons[pi] = "ally_fragment"
+            body_status[pi] = "ally"
+            continue
+        if memory is not None and mode != "off" and memory.matches(b, ts, is_head_candidate=False):
+            reasons[pi] = "ally_memory"
+            body_status[pi] = "ally"
+            ally_bodies_for_occ.append(b)
 
-        if is_suppressed:
-            suppressed.add(i)
-            for hi in attached_heads:
-                suppressed.add(hi)
+    # 5. Cascade suppression from suppressed bodies to their owned heads.
+    for hi in head_indices:
+        owner = head_owner.get(hi, -1)
+        if owner in reasons:
+            reasons[hi] = reasons[owner]
 
-    # Also filter isolated teammate head boxes when the player body box dropped out.
+    # 6. Classify remaining standalone heads (when ally body box dropped out).
     if has_image and mode != "off":
         for hi in head_indices:
-            if hi in suppressed or hi in attached_all_heads:
+            if hi in reasons or hi in head_owner:
                 continue
             hb = boxes_xyxy[hi]
-            hx1, hy1, hx2, hy2 = float(hb[0]), float(hb[1]), float(hb[2]), float(hb[3])
-            hw = max(1.0, hx2 - hx1)
-            hh = max(1.0, hy2 - hy1)
-            hcx = 0.5 * (hx1 + hx2)
-            if mode == "cs2_ally_overhead":
-                est_w = max(hw * 2.2, hh * 2.0)
-                est_h = hh * 5.0
-                pseudo_body = (hcx - est_w * 0.5, hy1, hcx + est_w * 0.5, hy1 + est_h)
-                if _is_cs2_ally_overhead(image_bgr, pseudo_body):
-                    suppressed.add(hi)
-            elif mode in {"ow2_enemy_red", "ow2_enemy_purple", "ow2_enemy_yellow"}:
-                if _classify_ow2_isolated_head(image_bgr, hb, mode) == "ally":
-                    suppressed.add(hi)
+            status = classify_isolated_head(image_bgr, hb, mode)
+            if status == "ally":
+                reasons[hi] = "ally_head"
+                if memory is not None:
+                    memory.record_confirmed(hb, ts, is_head_only=True)
+            elif status == "enemy":
+                if memory is not None:
+                    memory.evict_matching(hb, ts)
+            elif memory is not None and memory.matches(hb, ts, is_head_candidate=True):
+                reasons[hi] = "ally_memory_head"
 
-    return suppressed
+    # 7. Suppress enemies completely blocked behind a foreground ally torso (no
+    #    exposed head outside the foreground ally body), so shooting/aiming doesn't
+    #    drag into teammates' backs.
+    if ignore_ally_occluded and ally_bodies_for_occ:
+        for pi in player_indices:
+            if pi in reasons:
+                continue
+            b = boxes_xyxy[pi]
+            b_area = max(1e-6, _box_area(b))
+            # Check if this body has an exposed head clearly outside foreground allies.
+            has_exposed_head = False
+            for hi in owned_heads.get(pi, ()):
+                if hi in reasons:
+                    continue
+                hb = boxes_xyxy[hi]
+                hcx = 0.5 * (float(hb[0]) + float(hb[2]))
+                hcy = 0.5 * (float(hb[1]) + float(hb[3]))
+                if not any(
+                    float(ab[0]) <= hcx <= float(ab[2]) and float(ab[1]) <= hcy <= float(ab[3])
+                    for ab in ally_bodies_for_occ
+                ):
+                    has_exposed_head = True
+                    break
+            if has_exposed_head:
+                continue
+
+            for ab in ally_bodies_for_occ:
+                a_area = _box_area(ab)
+                if a_area >= b_area * 1.8 and (_box_inter_area(b, ab) / b_area) >= 0.78:
+                    reasons[pi] = "ally_occluded"
+                    for hi in owned_heads.get(pi, ()):
+                        reasons.setdefault(hi, "ally_occluded")
+                    break
+
+    return reasons
+
+
+def filter_ally_and_viewmodel_indices(
+    boxes_xyxy: Sequence[Sequence[float]],
+    classes: Sequence[int],
+    image_bgr: Optional[np.ndarray],
+    mode: str = "off",
+    player_class: int = 0,
+    head_class: int = 1,
+    filter_viewmodel: bool = True,
+    ignore_ally_occluded: bool = True,
+    memory: Optional[AllyMemory] = None,
+    now: Optional[float] = None,
+) -> set[int]:
+    """Return detection indices that should be suppressed as allies or viewmodels."""
+    return set(
+        filter_ally_and_viewmodel_with_reasons(
+            boxes_xyxy,
+            classes,
+            image_bgr,
+            mode=mode,
+            player_class=player_class,
+            head_class=head_class,
+            filter_viewmodel=filter_viewmodel,
+            ignore_ally_occluded=ignore_ally_occluded,
+            memory=memory,
+            now=now,
+        ).keys()
+    )

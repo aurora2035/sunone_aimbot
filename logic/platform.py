@@ -35,6 +35,7 @@ class InputBackend:
         self._lock = threading.Lock()
         self._mouse_controller = None
         self._mouse_button = None
+        self.last_dispatch_info = {}
 
         if IS_WINDOWS:
             self._init_win32()
@@ -113,13 +114,17 @@ class InputBackend:
         x = int(x)
         y = int(y)
         if x == 0 and y == 0:
+            self.last_dispatch_info = {"backend": "native_noop", "x": 0, "y": 0, "dispatched": True}
             return True
         if self.mode == "win32":
             self.win32api.mouse_event(self.win32con.MOUSEEVENTF_MOVE, x, y, 0, 0)
+            self.last_dispatch_info = {"backend": "win32_mouse_event", "x": x, "y": y, "dispatched": True}
             return True
         if self._mouse_controller is not None:
             self._mouse_controller.move(x, y)
+            self.last_dispatch_info = {"backend": "pynput", "x": x, "y": y, "dispatched": True}
             return True
+        self.last_dispatch_info = {"backend": self.mode, "x": x, "y": y, "dispatched": False}
         return False
 
     def left_down(self):

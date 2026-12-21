@@ -7,15 +7,24 @@ optional debug visuals.
 
 from __future__ import annotations
 
+from collections import deque
 import os
+import sys
 import time
 
 from logic.config_watcher import cfg
 from logic.logger import logger
 from logic.platform import input_backend
-from logic.aim_engine import AimController, AimParameters
+from logic.aim_engine import (
+    AimController,
+    AimParameters,
+    describe_lock_strength,
+    normalize_lock_strength,
+    step_lock_strength,
+)
 from logic.aim_profile import build_parameters, effective_values
-from logic.game_profiles import detect_foreground_game
+from logic.game_profiles import detect_foreground_game, detect_foreground_game_state
+from logic.session_diag import get_cursor_pos, session_diag
 from logic.shooting import shooting
 from logic.visual import visuals
 
@@ -34,8 +43,12 @@ class MouseThread:
         self._last_game_poll = 0.0
         self._game_poll_interval = 0.35
         self._lag_by_profile: dict[str, float] = {}
+        self._gain_scale_by_profile: dict[str, float] = {}
+        self._recent_tracker_moves: deque[tuple[float, float, float]] = deque(maxlen=16)
         self._last_target_seen_at: float | None = None
         self.bScope = False
+        self.last_aim_output = None
+        self.last_dispatch_info: dict[str, object] = {}
         self.controller = AimController(self._parameters())
         self._log_effective_parameters()
         self.setup_hardware()
@@ -88,10 +101,13 @@ class MouseThread:
         if not force and now - self._last_game_poll < self._game_poll_interval:
             return
         self._last_game_poll = now
-        detected = detect_foreground_game()
+        detected, is_own_window = detect_foreground_game_state()
+        if is_own_window:
+            return
         if detected != self._detected_game:
             old_key = self._active_profile_key()
             self._lag_by_profile[old_key] = self.controller.est_lag_s
+            self._gain_scale_by_profile[old_key] = self.controller.eff_gain_scale
             self._detected_game = detected
             self.controller.update_parameters(self._parameters())
             new_key = self._active_profile_key()
@@ -99,17 +115,58 @@ class MouseThread:
                 self.controller.est_lag_s = self._lag_by_profile[new_key]
             else:
                 self.controller.est_lag_s = self.controller.params.input_lag_ms / 1000.0
+            self.controller.eff_gain_scale = self._gain_scale_by_profile.get(new_key, 1.0)
+            self._recent_tracker_moves.clear()
             self._last_target_seen_at = None
             self._log_effective_parameters()
 
     def _log_effective_parameters(self):
         values = effective_values(self.controller.params)
+        strength, level, tag, _zh = self.current_lock_strength_info()
         logger.info(
-            "[Aim] profile=%s mode=%s counts/deg=(%.3f, %.3f) hfov=%.2f monitor=%s smoothing=%.2f",
+            "[Aim] profile=%s mode=%s counts/deg=(%.3f, %.3f) hfov=%.2f monitor=%s smoothing=%.2f lock=Lv.%d(%s %.0f%%)",
             self._detected_game or getattr(cfg, "aim_game_profile", "custom"),
             values["mode"], values["counts_per_deg_x"], values["counts_per_deg_y"],
             values["horizontal_fov_deg"], values["monitor"], self.controller.params.smoothing,
+            level, tag, strength * 100.0,
         )
+
+    def current_lock_strength_info(self) -> tuple[float, int, str, str]:
+        strength = normalize_lock_strength(
+            getattr(cfg, "aim_lock_strength", self.controller.params.lock_strength)
+        )
+        level, tag, zh_label = describe_lock_strength(strength)
+        return strength, level, tag, zh_label
+
+    def set_lock_strength(self, strength: float, persist: bool = False) -> tuple[float, int, str, str]:
+        norm = normalize_lock_strength(strength)
+        if hasattr(cfg, "set_lock_strength_value"):
+            norm = cfg.set_lock_strength_value(norm, persist=persist)
+        else:
+            cfg.aim_lock_strength = norm
+        updated = self._parameters()
+        self.controller.set_lock_strength(norm, max_counts_per_frame=updated.max_counts_per_frame)
+        fp_mod = sys.modules.get("logic.frame_parser")
+        if fp_mod is not None:
+            fp = getattr(fp_mod, "frameParser", None)
+            if fp is not None:
+                try:
+                    fp.update_settings()
+                except Exception:
+                    pass
+        level, tag, zh_label = describe_lock_strength(norm)
+        logger.info("[Aim] Lock strength -> Lv.%d %s (%.0f%% / %s)", level, tag, norm * 100.0, zh_label)
+        return norm, level, tag, zh_label
+
+    def cycle_lock_strength(
+        self,
+        direction: int = 1,
+        wrap: bool = True,
+        persist: bool = False,
+    ) -> tuple[float, int, str, str]:
+        cur = normalize_lock_strength(getattr(cfg, "aim_lock_strength", self.controller.params.lock_strength))
+        nxt = step_lock_strength(cur, direction=direction, wrap=wrap)
+        return self.set_lock_strength(nxt, persist=persist)
 
     def setup_hardware(self):
         if cfg.mouse_ghub and self.ghub is None:
@@ -151,13 +208,19 @@ class MouseThread:
         self.refresh_monitor_size()
         old_key = self._active_profile_key()
         self._lag_by_profile[old_key] = self.controller.est_lag_s
+        self._gain_scale_by_profile[old_key] = self.controller.eff_gain_scale
         if str(getattr(cfg, "aim_game_profile", "auto")).strip().lower() == "auto":
-            self._detected_game = detect_foreground_game()
+            detected, is_own_window = detect_foreground_game_state()
+            if not is_own_window:
+                self._detected_game = detected
             self._last_game_poll = time.perf_counter()
         changed = self.controller.update_parameters(self._parameters())
         new_key = self._active_profile_key()
         if new_key != old_key and new_key in self._lag_by_profile:
             self.controller.est_lag_s = self._lag_by_profile[new_key]
+            self.controller.eff_gain_scale = self._gain_scale_by_profile.get(new_key, 1.0)
+        elif not changed and new_key == old_key:
+            self.controller.eff_gain_scale = self._gain_scale_by_profile.get(new_key, self.controller.eff_gain_scale)
         if changed:
             self._log_effective_parameters()
         self.setup_hardware()
@@ -167,6 +230,8 @@ class MouseThread:
 
         Returns True while still inside the dropout grace hold window.
         """
+        self.last_aim_output = None
+        self.last_dispatch_info = {}
         now = time.perf_counter() if timestamp is None else float(timestamp)
         eff_grace = float(getattr(cfg, "aim_lost_grace_ms", 80.0)) if grace_ms is None else float(grace_ms)
         if (
@@ -177,12 +242,34 @@ class MouseThread:
         ):
             return True
         self._last_target_seen_at = None
+        self._recent_tracker_moves.clear()
         self.bScope = False
         self.controller.clear_target()
         return False
 
+    def consume_tracker_camera_shift_px(self, timestamp=None) -> tuple[float, float]:
+        if not self._recent_tracker_moves or not self.is_aim_active():
+            self._recent_tracker_moves.clear()
+            return (0.0, 0.0)
+        now = time.perf_counter() if timestamp is None else float(timestamp)
+        horizon_s = max(0.042, min(0.075, float(getattr(self.controller, "est_lag_s", 0.008)) + 0.018))
+        while self._recent_tracker_moves and (
+            now - self._recent_tracker_moves[0][0] > horizon_s or now < self._recent_tracker_moves[0][0]
+        ):
+            self._recent_tracker_moves.popleft()
+        if not self._recent_tracker_moves:
+            return (0.0, 0.0)
+        dx_deg = sum(m[1] for m in self._recent_tracker_moves)
+        dy_deg = sum(m[2] for m in self._recent_tracker_moves)
+        if dx_deg == 0.0 and dy_deg == 0.0:
+            return (0.0, 0.0)
+        return self.controller.angle_to_pixel_offset(dx_deg, dy_deg)
+
+    def is_lock_track_active(self) -> bool:
+        return bool(self.get_lock_track_key_state())
+
     def is_aim_active(self) -> bool:
-        return bool(cfg.mouse_auto_aim or self.get_shooting_key_state())
+        return bool(cfg.mouse_auto_aim or self.get_shooting_key_state() or self.get_lock_track_key_state())
 
     # ------------------------------------------------------------- processing
     def process_data(self, data):
@@ -203,7 +290,9 @@ class MouseThread:
             target_w = data.get("w", 0.0)
             target_h = data.get("h", 0.0)
             target_cls = data.get("cls")
-            target_key = data.get("track_id")
+            target_key = data.get("lock_id")
+            if target_key is None:
+                target_key = data.get("track_id")
             aim_part = data.get("aim_part")
             timestamp = data.get("timestamp")
         else:
@@ -217,15 +306,14 @@ class MouseThread:
 
         if target_key is None:
             target_key = (int(target_cls) if target_cls is not None else -1,)
-        elif aim_part is not None:
-            target_key = (target_key, aim_part)
 
         cap_time = time.perf_counter() if timestamp is None else float(timestamp)
         sent_time = time.perf_counter() if timestamp is not None else cap_time
         self._last_target_seen_at = cap_time
 
         shooting_state = self.get_shooting_key_state()
-        aim_active = bool(shooting_state or cfg.mouse_auto_aim)
+        lock_track_state = self.get_lock_track_key_state()
+        aim_active = bool(shooting_state or lock_track_state or cfg.mouse_auto_aim)
         self.visualize_target(target_x, target_y, target_cls)
 
         # Trigger checks the geometric box bounds (not vertically shifted aim offset).
@@ -242,79 +330,190 @@ class MouseThread:
             timestamp=cap_time,
             sent_time=sent_time,
             active=aim_active,
+            aim_part=aim_part,
         )
+        self.last_aim_output = output
+        self.last_dispatch_info = {}
         if aim_active and not cfg.disable_prediction:
             self.visualize_prediction(output.predicted_x, output.predicted_y, target_cls)
         if aim_active:
             self.visualize_history(output.predicted_x, output.predicted_y)
 
         if aim_active:
-            dispatched = self.move_mouse(output.move_x, output.move_y, shooting_state)
+            dispatched = self.move_mouse(output.move_x, output.move_y, bool(shooting_state or lock_track_state))
             if not dispatched:
                 self.controller.rollback_camera(output.move_x, output.move_y)
+            elif output.move_x != 0 or output.move_y != 0:
+                eff_cpd_x = self.controller._counts_per_deg_x / max(self.controller.eff_gain_scale, 1e-6)
+                eff_cpd_y = self.controller._counts_per_deg_y / max(self.controller.eff_gain_scale, 1e-6)
+                self._recent_tracker_moves.append((cap_time, output.move_x / eff_cpd_x, output.move_y / eff_cpd_y))
+        else:
+            self._recent_tracker_moves.clear()
+            self.last_dispatch_info = {
+                "backend": "inactive",
+                "dispatched": False,
+                "req_x": int(output.move_x),
+                "req_y": int(output.move_y),
+            }
 
         shooting.submit(self.bScope, shooting_state)
         return output
 
     def _send_ghub_split(self, move_x: int, move_y: int) -> bool:
-        # ghub_mouse.dll packs dx/dy into signed 8-bit HID bytes (-127..127).
-        # Splitting larger deltas prevents 8-bit overflow wrap-around.
-        rx, ry = move_x, move_y
         use_sendinput = not bool(getattr(self.ghub, "gmok", False))
-        while rx != 0 or ry != 0:
-            step_x = max(-127, min(127, rx))
-            step_y = max(-127, min(127, ry))
-            if use_sendinput:
-                try:
-                    sent = self.ghub.mouse_xy(step_x, step_y)
-                except Exception as exc:
-                    logger.error("[Mouse] GHub fallback SendInput error: %s", exc)
-                    return False
-                if sent == 0 or sent is False:
-                    return False
-            elif not self._call_backend(self.ghub.mouse_xy, step_x, step_y):
+        if use_sendinput:
+            try:
+                sent = self.ghub.mouse_xy(int(move_x), int(move_y))
+            except Exception as exc:
+                logger.error("[Mouse] GHub fallback SendInput error: %s", exc)
+                self.last_dispatch_info = {
+                    "backend": "ghub_sendinput",
+                    "gmok": 0,
+                    "ioctl_dropped": bool(getattr(self.ghub, "ioctl_dropped", False)),
+                    "req_x": int(move_x),
+                    "req_y": int(move_y),
+                    "dispatched": False,
+                    "error": str(exc),
+                }
                 return False
+            ok = sent != 0 and sent is not False
+            info = dict(getattr(self.ghub, "last_dispatch_info", {}) or {})
+            info.setdefault("backend", "ghub_sendinput")
+            info["req_x"] = int(move_x)
+            info["req_y"] = int(move_y)
+            info["dispatched"] = bool(ok)
+            if "ret" not in info:
+                info["ret"] = sent
+            self.last_dispatch_info = info
+            return ok
+
+        # LGHUB 2026 V2 16-bit virtual HID handles up to +/-32767 per packet without 8-bit wrap;
+        # Legacy V1 ghub_mouse.dll packs dx/dy into signed 8-bit HID bytes (-127..127).
+        proto = getattr(self.ghub, "protocol", "v1_dll")
+        max_step = 32767 if proto == "v2_16bit" else 127
+        backend_label = "ghub_v2_16bit" if proto == "v2_16bit" else "ghub_dll"
+        rx, ry = move_x, move_y
+        steps = 0
+        while rx != 0 or ry != 0:
+            step_x = max(-max_step, min(max_step, rx))
+            step_y = max(-max_step, min(max_step, ry))
+            ok_step = False
+            try:
+                ret = self.ghub.mouse_xy(step_x, step_y)
+                ok_step = True if proto != "v2_16bit" and ret is None else bool(ret)
+            except Exception as exc:
+                logger.error("[Mouse] GHub IOCTL move error: %s", exc)
+                ok_step = False
+            if not ok_step:
+                info = dict(getattr(self.ghub, "last_dispatch_info", {}) or {})
+                info.setdefault("backend", backend_label)
+                info["req_x"] = int(move_x)
+                info["req_y"] = int(move_y)
+                info["steps"] = steps + 1
+                info["dispatched"] = False
+                self.last_dispatch_info = info
+                return False
+            steps += 1
             rx -= step_x
             ry -= step_y
+        info = dict(getattr(self.ghub, "last_dispatch_info", {}) or {})
+        info.setdefault("backend", backend_label)
+        info["req_x"] = int(move_x)
+        info["req_y"] = int(move_y)
+        info["steps"] = steps
+        info["dispatched"] = True
+        self.last_dispatch_info = info
         return True
 
     def move_mouse(self, x, y, shooting_state):
         move_x = int(x)
         move_y = int(y)
         if move_x == 0 and move_y == 0:
+            self.last_dispatch_info = {
+                "backend": "noop_zero",
+                "dispatched": True,
+                "req_x": 0,
+                "req_y": 0,
+            }
             return True
 
         if shooting_state or cfg.mouse_auto_aim:
+            diag_on = bool(session_diag.enabled)
+            cursor_before = get_cursor_pos() if diag_on else None
             use_makcu = bool(getattr(cfg, "makcu_move", False))
+            ok = False
             if not cfg.mouse_ghub and not cfg.arduino_move and not cfg.mouse_rzr and not use_makcu:
-                if not input_backend.move_mouse(move_x, move_y):
-                    if not self._warned_input_unavailable:
-                        logger.warning("[Mouse] Native mouse movement backend is unavailable on this platform.")
-                        self._warned_input_unavailable = True
-                    return False
-                return True
-            if use_makcu:
+                ok = bool(input_backend.move_mouse(move_x, move_y))
+                if not ok and not self._warned_input_unavailable:
+                    logger.warning("[Mouse] Native mouse movement backend is unavailable on this platform.")
+                    self._warned_input_unavailable = True
+                info = dict(getattr(input_backend, "last_dispatch_info", {}) or {})
+                info.setdefault("backend", f"native_{getattr(input_backend, 'mode', 'unknown')}")
+                info["req_x"] = move_x
+                info["req_y"] = move_y
+                info["dispatched"] = ok
+            elif use_makcu:
                 if self.makcu is None:
                     from logic.makcu import get_makcu
                     self.makcu = get_makcu(cfg, connect=True)
+                err_msg = None
                 try:
                     ok = bool(self.makcu.move(move_x, move_y))
                 except Exception as exc:  # pragma: no cover - hardware specific
                     logger.error("[Mouse] MAKCU move exception: %s", exc)
+                    err_msg = str(exc)
                     ok = False
                 if not ok and not self._warned_makcu_unavailable:
                     logger.warning("[Mouse] MAKCU move failed; verify USB2 COM cable & port.")
                     self._warned_makcu_unavailable = True
                 elif ok:
                     self._warned_makcu_unavailable = False
-                return ok
-            if cfg.mouse_ghub:
-                return self._send_ghub_split(move_x, move_y)
-            if cfg.arduino_move:
+                info = {
+                    "backend": "makcu",
+                    "req_x": move_x,
+                    "req_y": move_y,
+                    "dispatched": ok,
+                    "error": err_msg,
+                }
+            elif cfg.mouse_ghub:
+                ok = bool(self._send_ghub_split(move_x, move_y))
+                info = dict(self.last_dispatch_info or {})
+            elif cfg.arduino_move:
                 from logic.arduino import arduino
-                return self._call_backend(arduino.move, move_x, move_y)
-            if cfg.mouse_rzr:
-                return self._call_backend(self.rzr.mouse_move, move_x, move_y, True)
+                ok = bool(self._call_backend(arduino.move, move_x, move_y))
+                info = {
+                    "backend": "arduino",
+                    "req_x": move_x,
+                    "req_y": move_y,
+                    "dispatched": ok,
+                }
+            elif cfg.mouse_rzr:
+                ok = bool(self._call_backend(self.rzr.mouse_move, move_x, move_y, True))
+                info = {
+                    "backend": "razer",
+                    "req_x": move_x,
+                    "req_y": move_y,
+                    "dispatched": ok,
+                }
+            else:
+                info = {"backend": "unknown", "req_x": move_x, "req_y": move_y, "dispatched": False}
+
+            if diag_on:
+                cursor_after = get_cursor_pos()
+                info["cursor_before"] = cursor_before
+                info["cursor_after"] = cursor_after
+                if cursor_before is not None and cursor_after is not None:
+                    info["cursor_dx"] = int(cursor_after[0] - cursor_before[0])
+                    info["cursor_dy"] = int(cursor_after[1] - cursor_before[1])
+            self.last_dispatch_info = info
+            return ok
+
+        self.last_dispatch_info = {
+            "backend": "gated_off",
+            "dispatched": False,
+            "req_x": move_x,
+            "req_y": move_y,
+        }
         return False
 
     @staticmethod
@@ -328,6 +527,12 @@ class MouseThread:
 
     def get_shooting_key_state(self):
         for key_name in cfg.hotkey_targeting_list:
+            if input_backend.is_pressed(key_name.strip()):
+                return True
+        return False
+
+    def get_lock_track_key_state(self):
+        for key_name in getattr(cfg, "hotkey_lock_track_list", ()):
             if input_backend.is_pressed(key_name.strip()):
                 return True
         return False

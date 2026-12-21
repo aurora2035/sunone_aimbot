@@ -85,6 +85,7 @@ class SimpleTracker:
         confidences: Sequence[float],
         now: float,
         indices: Optional[Sequence[int]] = None,
+        cam_shift_px: tuple[float, float] = (0.0, 0.0),
     ) -> list[Optional[int]]:
         """Associate detections with tracks; returns track id per input box."""
 
@@ -100,7 +101,18 @@ class SimpleTracker:
         active = list(self.tracks)
         matched_tracks: set[int] = set()
         matched_dets: set[int] = set()
+        cam_sx = float(cam_shift_px[0]) if cam_shift_px else 0.0
+        cam_sy = float(cam_shift_px[1]) if cam_shift_px else 0.0
+        shift_mag = float(np.hypot(cam_sx, cam_sy))
+        if shift_mag >= 4.0:
+            # Camera turned right/down (+sx, +sy) -> world targets shift (-sx, -sy) on screen.
+            ray_ux = -cam_sx / shift_mag
+            ray_uy = -cam_sy / shift_mag
+        else:
+            ray_ux = 0.0
+            ray_uy = 0.0
 
+        cam_comp_tracks: set[int] = set()
         if active:
             pred_boxes = np.stack([self._predict(t, now) for t in active]).astype(np.float32)
             iou = _iou_matrix(boxes, pred_boxes)
@@ -123,23 +135,47 @@ class SimpleTracker:
 
             pairs: list[tuple[float, int, int]] = []
             for ti, track in enumerate(active):
+                d_ti = float(diag[ti])
                 for di in range(n):
                     if int(classes[di]) != track.cls:
-                        continue
-                    g = float(gate[di, ti])
-                    if g > self.center_gate:
                         continue
                     ratio = float(area_ratio[di, ti])
                     if ratio < 0.35 or ratio > 2.8:
                         continue
+                    g = float(gate[di, ti])
                     ov = float(iou[di, ti])
-                    if ov >= self.iou_threshold:
-                        score = ov + (1.0 - min(g, 1.0)) * 0.25
-                        pairs.append((score, di, ti))
-                    elif ratio >= 0.45 and ratio <= 2.2:
-                        # Fallback for fast motion or tiny head boxes where IoU drops to 0.
-                        score = (1.0 - g / max(self.center_gate, 1e-6)) * (self.iou_threshold * 0.9)
-                        if score > 0.0:
+                    dx_screen = float(centres[di, 0] - t_centres[ti, 0])
+                    dy_screen = float(centres[di, 1] - t_centres[ti, 1])
+                    along = (dx_screen * ray_ux + dy_screen * ray_uy) if shift_mag >= 4.0 else 0.0
+                    perp = (
+                        float(np.hypot(dx_screen - along * ray_ux, dy_screen - along * ray_uy))
+                        if shift_mag >= 4.0
+                        else 0.0
+                    )
+
+                    if g <= self.center_gate:
+                        if ov >= self.iou_threshold:
+                            score = ov + (1.0 - min(g, 1.0)) * 0.25
+                            pairs.append((score, di, ti))
+                            continue
+                        elif 0.45 <= ratio <= 2.2:
+                            if shift_mag >= 12.0 and along < -max(14.0, shift_mag * 0.55):
+                                # Displacement runs opposite to a large expected screen shift from camera rotation:
+                                # keep only as last-resort fallback below valid forward camera-shift matches.
+                                pairs.append((0.005, di, ti))
+                                continue
+                            score = (1.0 - g / max(self.center_gate, 1e-6)) * (self.iou_threshold * 0.9)
+                            if score > 0.0:
+                                pairs.append((score, di, ti))
+                                continue
+
+                    if shift_mag >= 4.0 and 0.40 <= ratio <= 2.5:
+                        max_along = max(d_ti * self.center_gate, shift_mag * 6.5 + 24.0)
+                        max_perp = max(self.min_gate_px, d_ti * 0.90)
+                        if 0.0 < along <= max_along and perp <= max_perp:
+                            # Prefer actual shift proximity while keeping score below direct overlaps.
+                            norm_err = (abs(along - shift_mag) + 1.5 * perp) / max(max_along, 1.0)
+                            score = max(0.02, (1.0 - min(norm_err, 0.95)) * (self.iou_threshold * 0.75))
                             pairs.append((score, di, ti))
 
             pairs.sort(key=lambda p: (-p[0], p[1], p[2]))
@@ -149,17 +185,30 @@ class SimpleTracker:
                 matched_dets.add(di)
                 matched_tracks.add(ti)
                 track = active[ti]
+                used_cam_comp = float(gate[di, ti]) > self.center_gate
+                if used_cam_comp:
+                    cam_comp_tracks.add(ti)
+                old_cx = float((track.xyxy[0] + track.xyxy[2]) * 0.5)
+                old_cy = float((track.xyxy[1] + track.xyxy[3]) * 0.5)
+                new_cx = float((boxes[di, 0] + boxes[di, 2]) * 0.5)
+                new_cy = float((boxes[di, 1] + boxes[di, 3]) * 0.5)
+                step_dx = new_cx - old_cx
+                step_dy = new_cy - old_cy
+                along_step = (step_dx * ray_ux + step_dy * ray_uy) if shift_mag >= 4.0 else 0.0
+                cam_induced = bool(
+                    used_cam_comp or (shift_mag >= 4.0 and along_step >= max(8.0, 0.40 * shift_mag))
+                )
                 dt = max(1e-4, now - track.last_time)
                 if dt < 0.15:
-                    old_cx = float((track.xyxy[0] + track.xyxy[2]) * 0.5)
-                    old_cy = float((track.xyxy[1] + track.xyxy[3]) * 0.5)
-                    new_cx = float((boxes[di, 0] + boxes[di, 2]) * 0.5)
-                    new_cy = float((boxes[di, 1] + boxes[di, 3]) * 0.5)
-                    raw_vx = (new_cx - old_cx) / dt
-                    raw_vy = (new_cy - old_cy) / dt
-                    a = self.velocity_smoothing
-                    track.vx_px += a * (raw_vx - track.vx_px)
-                    track.vy_px += a * (raw_vy - track.vy_px)
+                    if cam_induced:
+                        track.vx_px *= 0.35
+                        track.vy_px *= 0.35
+                    else:
+                        raw_vx = step_dx / dt
+                        raw_vy = step_dy / dt
+                        a = self.velocity_smoothing
+                        track.vx_px += a * (raw_vx - track.vx_px)
+                        track.vy_px += a * (raw_vy - track.vy_px)
                 track.xyxy = boxes[di].copy()
                 track.confidence = float(confidences[di])
                 track.last_time = now
