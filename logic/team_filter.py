@@ -174,6 +174,41 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
     return "unknown"
 
 
+def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float], mode: str) -> str:
+    """Inspect overhead nameplate and head halo for an isolated OW2 head box."""
+    img_h, img_w = image_bgr.shape[:2]
+    hx1, hy1, hx2, hy2 = (float(v) for v in head_xyxy)
+    hw = max(1.0, hx2 - hx1)
+    hh = max(1.0, hy2 - hy1)
+
+    ix1 = max(0, int(round(hx1 - max(8.0, 1.1 * hw))))
+    ix2 = min(img_w, int(round(hx2 + max(8.0, 1.1 * hw))))
+    oh_y1 = max(0, int(round(hy1 - max(14.0, 2.6 * hh))))
+    oh_y2 = min(img_h, int(round(hy1 + max(3.0, 0.25 * hh))))
+
+    enemy_total = 0
+    ally_total = 0
+    if ix2 > ix1 and oh_y2 > oh_y1:
+        e_oh, a_oh = _count_enemy_ally_pixels(image_bgr[oh_y1:oh_y2, ix1:ix2], mode)
+        enemy_total += e_oh * 2
+        ally_total += a_oh * 2
+
+    bx1 = max(0, int(round(hx1 - 4)))
+    bx2 = min(img_w, int(round(hx2 + 4)))
+    by1 = max(0, int(round(hy1 - 4)))
+    by2 = min(img_h, int(round(hy2 + 4)))
+    if bx2 > bx1 and by2 > by1:
+        e_h, a_h = _count_enemy_ally_pixels(image_bgr[by1:by2, bx1:bx2], mode)
+        enemy_total += e_h
+        ally_total += a_h
+
+    if enemy_total >= max(5, int(ally_total * 1.4)):
+        return "enemy"
+    if ally_total >= max(8, int(enemy_total * 2.2)) and enemy_total <= 4:
+        return "ally"
+    return "unknown"
+
+
 def is_likely_viewmodel(
     box_xyxy: Sequence[float],
     has_attached_head: bool,
@@ -230,6 +265,7 @@ def filter_ally_and_viewmodel_indices(
 
     head_indices = [i for i in range(n) if int(classes[i]) == head_class]
     suppressed: set[int] = set()
+    attached_all_heads: set[int] = set()
 
     for i in range(n):
         if int(classes[i]) != player_class:
@@ -242,10 +278,19 @@ def filter_ally_and_viewmodel_indices(
         attached_heads: list[int] = []
         for hi in head_indices:
             hb = boxes_xyxy[hi]
-            hcx = 0.5 * (float(hb[0]) + float(hb[2]))
-            hcy = 0.5 * (float(hb[1]) + float(hb[3]))
-            if (bx1 - 0.1 * bw) <= hcx <= (bx2 + 0.1 * bw) and by1 <= hcy <= by1 + 0.55 * bh:
+            hx1, hy1, hx2, hy2 = float(hb[0]), float(hb[1]), float(hb[2]), float(hb[3])
+            hcx = 0.5 * (hx1 + hx2)
+            hcy = 0.5 * (hy1 + hy2)
+            hh = max(1e-6, hy2 - hy1)
+            upper_tol = max(0.18 * bh, 0.75 * hh)
+            horiz_ok = (bx1 - 0.15 * bw) <= hcx <= (bx2 + 0.15 * bw)
+            vert_ok = (by1 - upper_tol) <= hcy <= (by1 + 0.55 * bh) and hy2 >= (by1 - max(8.0, 0.25 * hh))
+            inter_w = max(0.0, min(hx2, bx2) - max(hx1, bx1))
+            inter_h = max(0.0, min(hy2, by2) - max(hy1, by1))
+            overlap_ok = (inter_w * inter_h) > 0.0 and hcy <= by1 + 0.55 * bh
+            if horiz_ok and (vert_ok or overlap_ok):
                 attached_heads.append(hi)
+                attached_all_heads.add(hi)
 
         is_suppressed = False
         if filter_viewmodel and has_image and is_likely_viewmodel(b, bool(attached_heads), img_w, img_h):
@@ -263,5 +308,25 @@ def filter_ally_and_viewmodel_indices(
             suppressed.add(i)
             for hi in attached_heads:
                 suppressed.add(hi)
+
+    # Also filter isolated teammate head boxes when the player body box dropped out.
+    if has_image and mode != "off":
+        for hi in head_indices:
+            if hi in suppressed or hi in attached_all_heads:
+                continue
+            hb = boxes_xyxy[hi]
+            hx1, hy1, hx2, hy2 = float(hb[0]), float(hb[1]), float(hb[2]), float(hb[3])
+            hw = max(1.0, hx2 - hx1)
+            hh = max(1.0, hy2 - hy1)
+            hcx = 0.5 * (hx1 + hx2)
+            if mode == "cs2_ally_overhead":
+                est_w = max(hw * 2.2, hh * 2.0)
+                est_h = hh * 5.0
+                pseudo_body = (hcx - est_w * 0.5, hy1, hcx + est_w * 0.5, hy1 + est_h)
+                if _is_cs2_ally_overhead(image_bgr, pseudo_body):
+                    suppressed.add(hi)
+            elif mode in {"ow2_enemy_red", "ow2_enemy_purple", "ow2_enemy_yellow"}:
+                if _classify_ow2_isolated_head(image_bgr, hb, mode) == "ally":
+                    suppressed.add(hi)
 
     return suppressed

@@ -57,11 +57,15 @@ class AimPipeline:
         self.selector = TargetSelector()
         self.track_ids: list[Optional[int]] = []
         self.last_result: Optional[FrameResult] = None
+        self._fallback_track_id: int = -1
+        self._last_fallback_pos: Optional[tuple[float, float]] = None
 
     def reset(self) -> None:
         self.tracker.reset()
         self.selector.reset()
         self.track_ids = []
+        self._fallback_track_id = -1
+        self._last_fallback_pos = None
 
     def process_detections(
         self,
@@ -141,8 +145,18 @@ class AimPipeline:
 
         self.selector.update_config(selector_config_from_cfg(cfg, center_x, center_y, capture_w, capture_h))
         target = self.selector.select(candidates, now=timestamp, aim_active=aim_active)
-        if target is not None and target.track_id is None and not bool(getattr(cfg, "aim_tracker_required", False)):
-            target.track_id = -int(target.index) - 1
+        if target is None:
+            self._last_fallback_pos = None
+        elif target.track_id is None and not bool(getattr(cfg, "aim_tracker_required", False)):
+            tx = float(target.box_x if target.box_x is not None else target.x)
+            ty = float(target.box_y if target.box_y is not None else target.y)
+            gate = max(36.0, float(target.w) * 1.4, float(target.h) * 0.9)
+            if self._last_fallback_pos is not None:
+                px, py = self._last_fallback_pos
+                if float(np.hypot(tx - px, ty - py)) > gate:
+                    self._fallback_track_id -= 1
+            target.track_id = self._fallback_track_id
+            self._last_fallback_pos = (tx, ty)
 
         result = FrameResult(
             target=target,

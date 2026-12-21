@@ -1,18 +1,20 @@
 @echo off
-setlocal
+setlocal EnableExtensions
 cd /d "%~dp0"
 
 set "VENV_DIR=.venv"
 set "VENV_PYTHON=%VENV_DIR%\Scripts\python.exe"
-set "VENV_ACTIVATE=%VENV_DIR%\Scripts\activate.bat"
 set "PY_DEPS_STAMP=%VENV_DIR%\.ai_python_deps.stamp"
 
 if not exist "%VENV_PYTHON%" (
-    echo [INFO] Creating virtual environment...
-    py -3 -m venv "%VENV_DIR%" 2>nul
+    call :find_base_python
     if errorlevel 1 (
-        python -m venv "%VENV_DIR%"
+        echo [ERROR] No valid Python 3.12+ interpreter found. Install Python 3.12 and retry.
+        pause
+        exit /b 1
     )
+    echo [INFO] Creating virtual environment using %BASE_PY% ...
+    "%BASE_PY%" -m venv "%VENV_DIR%"
     if errorlevel 1 (
         echo [ERROR] Failed to create virtual environment.
         pause
@@ -20,92 +22,92 @@ if not exist "%VENV_PYTHON%" (
     )
 )
 
-call "%VENV_ACTIVATE%"
-if errorlevel 1 (
-    echo [ERROR] Failed to activate virtual environment.
-    pause
-    exit /b 1
-)
-
-call :check_python_deps
+call :check_runtime_ready
 if errorlevel 1 goto install_python_deps
-echo [INFO] Python dependencies are up to date.
-goto python_deps_ready
+echo [INFO] Python CUDA runtime is ready.
+goto run_main
 
 :install_python_deps
-echo [INFO] Installing dependencies...
-python -m pip install --upgrade pip
+echo [INFO] Installing/updating CUDA PyTorch and runtime dependencies...
+if not exist ".pip-tmp" mkdir ".pip-tmp"
+set "TEMP=%~dp0.pip-tmp"
+set "TMP=%~dp0.pip-tmp"
+
+"%VENV_PYTHON%" -m pip install --no-cache-dir --upgrade pip
 if errorlevel 1 (
     echo [ERROR] Failed to upgrade pip.
     pause
     exit /b 1
 )
 
-python -m pip install -r requirements.txt
+call :install_torch_cuda
 if errorlevel 1 (
-    echo [ERROR] Failed to install dependencies.
+    echo [ERROR] Failed to install PyTorch CUDA dependencies.
     pause
     exit /b 1
 )
 
-call :touch_python_deps_stamp
+"%VENV_PYTHON%" -m pip install --no-cache-dir numpy opencv-python ultralytics mss pywin32 screeninfo bettercam pyserial pynput keyboard psutil requests supervision onnxruntime-gpu fastapi "uvicorn[standard]" python-multipart
 if errorlevel 1 (
-    echo [ERROR] Failed to update Python dependency stamp.
-    pause
-    exit /b 1
+    echo [WARN] Default PyPI failed; retrying via Tsinghua PyPI mirror...
+    "%VENV_PYTHON%" -m pip install --no-cache-dir -i https://pypi.tuna.tsinghua.edu.cn/simple/ numpy opencv-python ultralytics mss pywin32 screeninfo bettercam pyserial pynput keyboard psutil requests supervision onnxruntime-gpu fastapi "uvicorn[standard]" python-multipart
+    if errorlevel 1 (
+        echo [ERROR] Failed to install runtime packages.
+        pause
+        exit /b 1
+    )
 )
 
-:python_deps_ready
-call :ensure_torch_cuda
-if errorlevel 1 (
-    pause
-    exit /b 1
-)
+if exist ".pip-tmp" rmdir /s /q ".pip-tmp" >nul 2>&1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath 'requirements.txt').Hash; Set-Content -LiteralPath '%PY_DEPS_STAMP%' -Value $hash -NoNewline -Encoding ascii -Force" >nul 2>&1
 
-python run.py
+:run_main
+if /i "%~1"=="--setup-only" (
+    endlocal & exit /b 0
+)
+"%VENV_PYTHON%" run.py
 set "AI_EXIT_CODE=%errorlevel%"
-
+if not "%AI_EXIT_CODE%"=="0" (
+    echo [ERROR] run.py exited with code %AI_EXIT_CODE%.
+    pause
+)
 endlocal & exit /b %AI_EXIT_CODE%
 
-:check_python_deps
-if not exist "%PY_DEPS_STAMP%" exit /b 1
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$stampPath = '%PY_DEPS_STAMP%'; if (!(Test-Path -LiteralPath $stampPath)) { exit 1 }; $expected = (Get-Content -LiteralPath $stampPath -Raw).Trim(); $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath 'requirements.txt').Hash; if ($expected -ne $actual) { exit 1 }; exit 0"
+:check_runtime_ready
+"%VENV_PYTHON%" -c "import torch, ultralytics, cv2, mss, win32api, screeninfo, serial; assert torch.cuda.is_available(), 'CUDA unavailable'" >nul 2>&1
 exit /b %errorlevel%
 
-:touch_python_deps_stamp
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath 'requirements.txt').Hash; Set-Content -LiteralPath '%PY_DEPS_STAMP%' -Value $hash -NoNewline -Encoding ascii -Force"
+:install_torch_cuda
+"%VENV_PYTHON%" -c "import torch; assert torch.cuda.is_available()" >nul 2>&1
+if not errorlevel 1 exit /b 0
+"%VENV_PYTHON%" -m pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cu128
+if not errorlevel 1 exit /b 0
+echo [WARN] Official PyTorch index unreachable; retrying via NJU cu128 mirror...
+"%VENV_PYTHON%" -m pip install --no-cache-dir torch==2.9.1+cu128 torchvision --index-url https://mirrors.nju.edu.cn/pytorch/whl/cu128/
 exit /b %errorlevel%
 
-:ensure_torch_cuda
-call :check_torch_cuda
+:find_base_python
+set "BASE_PY="
+where py >nul 2>&1
 if not errorlevel 1 (
-    echo [INFO] PyTorch CUDA support is available.
+    for /f "delims=" %%I in ('py -3 -c "import sys; print(sys.executable)" 2^>nul') do (
+        if exist "%%~I" set "BASE_PY=%%~I"
+    )
+)
+if defined BASE_PY exit /b 0
+for /f "delims=" %%I in ('where python 2^>nul') do (
+    echo "%%~I" | find /i "WindowsApps" >nul
+    if errorlevel 1 (
+        if exist "%%~I" (
+            set "BASE_PY=%%~I"
+            goto :found_py
+        )
+    )
+)
+:found_py
+if defined BASE_PY exit /b 0
+if exist "C:\Users\aurora\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe" (
+    set "BASE_PY=C:\Users\aurora\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe"
     exit /b 0
 )
-
-echo [INFO] PyTorch CUDA support is not available. Installing PyTorch for CUDA 12.8...
-python -m pip uninstall torch torchvision torchaudio -y
-if errorlevel 1 (
-    echo [ERROR] Failed to uninstall existing PyTorch packages.
-    exit /b 1
-)
-
-python -m pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu128
-if errorlevel 1 (
-    echo [ERROR] Failed to install PyTorch with CUDA 12.8 support.
-    exit /b 1
-)
-
-call :check_torch_cuda
-if errorlevel 1 (
-    echo [ERROR] PyTorch is installed, but CUDA is still not available in this environment.
-    python -c "import sys; print('Python executable:', sys.executable); import torch; print('Torch version:', torch.__version__); print('Torch CUDA build:', getattr(torch.version, 'cuda', None)); print('Torch file:', getattr(torch, '__file__', 'unknown')); print('CUDA available:', torch.cuda.is_available()); print('CUDA device count:', torch.cuda.device_count())"
-    exit /b 1
-)
-
-echo [INFO] PyTorch CUDA support is available.
-exit /b 0
-
-:check_torch_cuda
-python -c "import sys, torch; sys.exit(0 if torch.cuda.is_available() else 1)" >nul 2>&1
-exit /b %errorlevel%
+exit /b 1

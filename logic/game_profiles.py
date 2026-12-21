@@ -9,6 +9,7 @@ inconsistent between Overwatch 2 and CS2.
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import os
 import platform
 from typing import Any, Optional
@@ -67,28 +68,74 @@ def _window_title_and_exe() -> tuple[str, str]:
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPWSTR,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.LPWSTR,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return "", ""
-        length = user32.GetWindowTextLengthW(hwnd)
-        title_buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, title_buf, length + 1)
-        title = title_buf.value or ""
+
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value == os.getpid():
+            # Never call synchronous window-message queries on our own process windows
+            # (e.g. Visuals OpenCV thread blocked on queue.get() would AB-BA deadlock).
+            return "", ""
 
         exe = ""
-        pid = ctypes.c_ulong(0)
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         if pid.value:
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
             if handle:
                 try:
-                    size = ctypes.c_ulong(1024)
+                    size = wintypes.DWORD(1024)
                     path_buf = ctypes.create_unicode_buffer(1024)
                     if kernel32.QueryFullProcessImageNameW(handle, 0, path_buf, ctypes.byref(size)):
                         exe = path_buf.value or ""
                 finally:
                     kernel32.CloseHandle(handle)
+
+        # Only fetch window title when exe lookup failed (e.g. elevated process),
+        # and always use SendMessageTimeoutW so a hung foreground window cannot stall main loop.
+        title = ""
+        if not exe:
+            WM_GETTEXT = 0x000D
+            SMTO_ABORTIFHUNG = 0x0002
+            title_buf = ctypes.create_unicode_buffer(256)
+            copied = ctypes.c_size_t(0)
+            ok = user32.SendMessageTimeoutW(
+                hwnd,
+                WM_GETTEXT,
+                256,
+                title_buf,
+                SMTO_ABORTIFHUNG,
+                40,
+                ctypes.byref(copied),
+            )
+            if ok:
+                title = title_buf.value or ""
         return title, exe
     except Exception:
         return "", ""

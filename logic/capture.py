@@ -88,6 +88,7 @@ class Capture(threading.Thread):
             cfg.bettercam_monitor_id,
             cfg.bettercam_gpu_id,
             int(getattr(cfg, "bettercam_max_buffer_len", 4)),
+            float(getattr(cfg, "bettercam_acquire_timeout", 0.02)),
             cfg.Obs_camera_id,
             self._read_publish_mode(),
         )
@@ -160,15 +161,25 @@ class Capture(threading.Thread):
 
     def run(self):
         next_frame_at = time.perf_counter()
+        bc_idle_since = None
         try:
             while self.running:
                 frame = self.capture_frame()
                 if frame is not None:
+                    bc_idle_since = None
                     self._publish_frame(frame)
                 elif self._capture_backend == "bettercam":
-                    time.sleep(0.001)
+                    now = time.perf_counter()
+                    if bc_idle_since is None:
+                        bc_idle_since = now
+                    timeout_s = max(0.001, float(getattr(cfg, "bettercam_acquire_timeout", 0.02) or 0.02))
+                    if now - bc_idle_since >= timeout_s:
+                        time.sleep(min(0.005, max(0.001, timeout_s * 0.25)))
+                    else:
+                        time.sleep(0.001)
 
                 if self._capture_backend != "bettercam":
+                    bc_idle_since = None
                     next_frame_at = self._sleep_until_next_frame(next_frame_at)
         finally:
             self._release_backend()
@@ -186,7 +197,7 @@ class Capture(threading.Thread):
 
             if self._capture_backend == "mss" and self.monitor is not None:
                 if self.sct is None:
-                    self.sct = mss.mss()
+                    self.sct = mss.MSS() if hasattr(mss, "MSS") else mss.mss()
                 screenshot = self.sct.grab(self.monitor)
                 img = np.frombuffer(screenshot.bgra, np.uint8).reshape((screenshot.height, screenshot.width, 4))
                 return cv2.cvtColor(img, cv2.COLOR_BGRA2BGR)
@@ -212,14 +223,15 @@ class Capture(threading.Thread):
                 del self._capture_times[:60]
             self._frame_cond.notify_all()
         if self._publish_mode == "queue":
+            packet = (frame, captured_at)
             try:
-                self.frame_queue.put_nowait(frame)
+                self.frame_queue.put_nowait(packet)
             except queue.Full:
                 try:
                     self.frame_queue.get_nowait()
                 except queue.Empty:
                     pass
-                self.frame_queue.put_nowait(frame)
+                self.frame_queue.put_nowait(packet)
 
     def _sleep_until_next_frame(self, next_frame_at):
         next_frame_at += self._frame_interval
@@ -246,8 +258,13 @@ class Capture(threading.Thread):
                 self.last_frame_time = captured_at
                 return frame
         try:
-            frame = self.frame_queue.get(timeout=0.1)
-            self.last_frame_time = time.perf_counter()
+            item = self.frame_queue.get(timeout=0.1)
+            if isinstance(item, tuple) and len(item) == 2:
+                frame, captured_at = item
+                self.last_frame_time = float(captured_at)
+            else:
+                frame = item
+                self.last_frame_time = time.perf_counter()
             return frame
         except queue.Empty:
             return None

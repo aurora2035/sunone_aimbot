@@ -5,6 +5,13 @@ import time
 import torch
 from ultralytics import YOLO
 
+try:
+    from ultralytics.cfg import DEFAULT_CFG_DICT as _ULTRALYTICS_CFG
+except Exception:
+    _ULTRALYTICS_CFG = {}
+
+_USE_QUANTIZE_ARG = "quantize" in _ULTRALYTICS_CFG
+
 from logic.config_watcher import cfg
 from logic.checks import run_checks
 from logic.logger import logger
@@ -19,13 +26,13 @@ def _device_name() -> str:
 def perform_detection(model, image):
     """Run one detection on a single BGR frame and return the YOLO result."""
     ai_device = _device_name()
+    use_fp16 = "cpu" not in ai_device
     kwargs = dict(
         source=image,
         imgsz=cfg.ai_model_image_size,
         conf=cfg.AI_conf,
         iou=0.50,
         device=cfg.AI_device,
-        half="cpu" not in ai_device,
         max_det=20,
         agnostic_nms=False,
         augment=False,
@@ -40,6 +47,10 @@ def perform_detection(model, image):
         stream=False,
         cfg="logic/game.yaml",
     )
+    if _USE_QUANTIZE_ARG:
+        kwargs["quantize"] = 16 if use_fp16 else None
+    else:
+        kwargs["half"] = use_fp16
     results = model.predict(**kwargs)
     if isinstance(results, (list, tuple)):
         return results[0] if results else None

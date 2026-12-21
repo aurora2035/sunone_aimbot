@@ -127,9 +127,19 @@ class FrameParser:
                 visuals.clear()
                 self._draw_boxes(visuals, result)
             grace_ms = float(getattr(cfg, "aim_lost_grace_ms", 80.0)) if aim_active else 0.0
-            mouse.notify_no_target(now, grace_ms=grace_ms)
+            in_grace = bool(mouse.notify_no_target(now, grace_ms=grace_ms))
             if cfg.auto_shoot or cfg.triggerbot:
-                shooting.submit(False, False)
+                if (
+                    in_grace
+                    and cfg.auto_shoot
+                    and not cfg.triggerbot
+                    and not cfg.mouse_auto_aim
+                    and mouse.bScope
+                    and mouse.get_shooting_key_state()
+                ):
+                    shooting.submit(mouse.bScope, True)
+                else:
+                    shooting.submit(False, False)
         return target
 
     def _draw_boxes(self, visuals, result):

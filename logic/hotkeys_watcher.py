@@ -7,6 +7,7 @@ import cv2
 
 from logic.capture import capture
 from logic.config_watcher import cfg
+from logic.logger import logger
 from logic.model_classes import (
     HEAD_CLASS_ID,
     HIDEOUT_TARGET_CLASS_IDS,
@@ -38,14 +39,26 @@ class HotkeysWatcher(threading.Thread):
             # terminate
             if input_backend.is_pressed(cfg.hotkey_exit):
                 try:
+                    from logic.shooting import shooting
+
+                    shooting.stop()
+                except Exception:
+                    pass
+                try:
                     from logic.makcu import release_active_makcu
 
                     release_active_makcu()
                 except Exception:
                     pass
-                capture.Quit()
+                try:
+                    capture.Quit()
+                except Exception:
+                    pass
                 if cfg.show_window:
-                    visuals.stop()
+                    try:
+                        visuals.stop()
+                    except Exception:
+                        pass
                 os._exit(0)
             time.sleep(0.01)
 
@@ -54,8 +67,11 @@ class HotkeysWatcher(threading.Thread):
         app_reload_cfg = input_backend.is_pressed(cfg.hotkey_reload_config)
 
         if app_reload_cfg and not cfg_reload_prev_state:
-            cfg.Read(verbose=True)
-            self.apply_config_changes()
+            try:
+                cfg.Read(verbose=True)
+                self.apply_config_changes()
+            except Exception as exc:
+                logger.error("[Hotkeys] Manual config reload failed: %s", exc)
 
         return app_reload_cfg
 
@@ -64,21 +80,42 @@ class HotkeysWatcher(threading.Thread):
         if now < self._next_config_poll_at:
             return
         self._next_config_poll_at = now + 0.25
-        if cfg.reload_if_changed(verbose=True):
-            self.apply_config_changes()
+        try:
+            if cfg.reload_if_changed(verbose=True):
+                self.apply_config_changes()
+        except Exception as exc:
+            logger.error("[Hotkeys] Auto config reload failed: %s", exc)
 
     def apply_config_changes(self):
-        capture.restart()
-        mouse.update_settings()
+        try:
+            capture.restart()
+        except Exception as exc:
+            logger.error("[Hotkeys] Failed to restart capture on reload: %s", exc)
+
+        try:
+            mouse.update_settings()
+        except Exception as exc:
+            logger.error("[Hotkeys] Failed to update mouse settings on reload: %s", exc)
+
         try:
             from logic.frame_parser import frameParser
 
             frameParser.update_settings()
         except ImportError:
             pass
-        self.clss = self.active_classes()
+        except Exception as exc:
+            logger.error("[Hotkeys] Failed to update frameParser on reload: %s", exc)
+
+        try:
+            self.clss = self.active_classes()
+        except Exception as exc:
+            logger.error("[Hotkeys] Failed to refresh active classes on reload: %s", exc)
+
         if cfg.show_window == False:
-            cv2.destroyAllWindows()
+            try:
+                cv2.destroyAllWindows()
+            except Exception:
+                pass
 
     def active_classes(self) -> List[int]:
         clss = [PLAYER_CLASS_ID]

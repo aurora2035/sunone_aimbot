@@ -64,7 +64,13 @@ class Visuals(threading.Thread):
         prev_frame_time = time.perf_counter()
             
         while True:
-            self.image = self.queue.get()
+            try:
+                self.image = self.queue.get(timeout=0.05)
+            except queue.Empty:
+                if cfg.show_window and self.debug_window_open:
+                    if cv2.waitKey(1) & 0xFF == ord('q'):
+                        break
+                continue
             
             if self.image is None:
                 self.destroy()

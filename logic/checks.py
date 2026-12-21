@@ -81,6 +81,15 @@ def Warnings():
     selected_methods = sum([bool(cfg.arduino_move), bool(cfg.mouse_ghub), bool(cfg.mouse_rzr), use_makcu_move])
     if selected_methods > 1:
         raise ValueError("WARNING: You use more than one mouse input method.")
+
+    selected_hw_shoot = sum([bool(cfg.arduino_shoot), use_makcu_shoot])
+    if selected_hw_shoot > 1:
+        raise ValueError("WARNING: You use more than one hardware shoot method (arduino_shoot and makcu_shoot).")
+    if (cfg.mouse_ghub or cfg.mouse_rzr) and selected_hw_shoot > 0:
+        logger.warning(
+            "Both mouse_ghub/mouse_rzr and hardware serial shoot (makcu_shoot/arduino_shoot) are enabled; "
+            "shooting routes through mouse_ghub/mouse_rzr first."
+        )
     
     # Debug
     if cfg.show_window:

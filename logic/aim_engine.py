@@ -191,6 +191,8 @@ class AimController:
         self.cam_visible_y = 0.0
         self.pending_x = 0.0
         self.pending_y = 0.0
+        self._pre_step_pending_x: Optional[float] = None
+        self._pre_step_pending_y: Optional[float] = None
         self.dt_ema = 1.0 / 60.0
         self._target_acquired_time: Optional[float] = None
         self._humanize_phase = 0.0
@@ -210,12 +212,17 @@ class AimController:
         dy_deg = move_y / self._counts_per_deg_y
         self.camera_angle_x -= dx_deg
         self.camera_angle_y -= dy_deg
+        popped = False
         if self._moves:
             last = self._moves[-1]
             if not last.committed and abs(last.dx_deg - dx_deg) < 1e-6 and abs(last.dy_deg - dy_deg) < 1e-6:
                 self._moves.pop()
-        self.pending_x = _clamp(self.pending_x + move_x, -2.0, 2.0)
-        self.pending_y = _clamp(self.pending_y + move_y, -2.0, 2.0)
+                popped = True
+        if popped and self._pre_step_pending_x is not None and self._pre_step_pending_y is not None:
+            self.pending_x = self._pre_step_pending_x
+            self.pending_y = self._pre_step_pending_y
+        self._pre_step_pending_x = None
+        self._pre_step_pending_y = None
 
     # --------------------------------------------------------------- geometry
     @property
@@ -606,6 +613,8 @@ class AimController:
 
         dz_x = max(p.deadzone_counts, p.deadzone_deg * counts_per_deg_x)
         dz_y = max(p.deadzone_counts, p.deadzone_deg * counts_per_deg_y)
+        self._pre_step_pending_x = self.pending_x
+        self._pre_step_pending_y = self.pending_y
 
         if reaction_waiting:
             self.pending_x = 0.0

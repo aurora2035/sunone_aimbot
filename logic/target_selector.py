@@ -131,15 +131,39 @@ def synthesize_head_from_body(
         cy = (cand.xyxy[1] + cand.xyxy[3]) / 2.0
         overlap = _box_iou(cand.xyxy, target.xyxy)
         hx1, hy1, hx2, hy2 = cand.xyxy
+        hh = max(1e-6, hy2 - hy1)
         horizontal_ok = (bx1 - bw * 0.1) <= cx <= (bx2 + bw * 0.1)
         vertical_overlap = min(hy2, by2) - max(hy1, by1)
-        vertical_ok = vertical_overlap > 0.0 and cy <= by1 + bh * 0.55
-        if overlap > 0.05 or (horizontal_ok and vertical_ok and _center_in_box(cx, cy, target.xyxy, margin=0.0)):
+        vertical_ok = vertical_overlap > 0.0 and (by1 - hh * 0.35) <= cy <= by1 + bh * 0.55
+        if overlap > 0.05 or (horizontal_ok and vertical_ok):
             score = overlap + cand.confidence * 0.25
             if score > best_score:
                 best_score = score
                 best = cand
     return best
+
+
+def _head_belongs_to_any_body(head: Candidate, bodies: Sequence[Candidate]) -> bool:
+    """Return True if a head box overlaps or sits on any detected player body."""
+    if not bodies:
+        return False
+    hx1, hy1, hx2, hy2 = head.xyxy
+    hcx = 0.5 * (hx1 + hx2)
+    hcy = 0.5 * (hy1 + hy2)
+    hh = max(1e-6, hy2 - hy1)
+    for body in bodies:
+        if _box_iou(head.xyxy, body.xyxy) > 0.02:
+            return True
+        bx1, by1, bx2, by2 = body.xyxy
+        bw = max(1e-6, bx2 - bx1)
+        bh = max(1e-6, by2 - by1)
+        if (
+            (bx1 - 0.15 * bw) <= hcx <= (bx2 + 0.15 * bw)
+            and (by1 - max(0.20 * bh, 0.80 * hh)) <= hcy <= (by1 + 0.55 * bh)
+            and hy2 >= by1 - max(6.0, 0.12 * bh)
+        ):
+            return True
+    return False
 
 
 class TargetSelector:
@@ -447,9 +471,9 @@ class TargetSelector:
                     )
                 )
 
-        if eff_bone != "upper_body" and not bodies:
+        if eff_bone != "upper_body":
             for head in heads:
-                if head.index not in used_heads:
+                if head.index not in used_heads and not _head_belongs_to_any_body(head, bodies):
                     aim_y = head.y + head_y_offset * head.h
                     aim_candidates.append(
                         Candidate(

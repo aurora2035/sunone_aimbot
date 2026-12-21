@@ -905,5 +905,455 @@ class TestMakcuDriverAndIntegration(unittest.TestCase):
                     sys.modules[k] = v
 
 
+class _StrictEolSerial(_FakeSerial):
+    def __init__(self, required_eol=b"\r", short_write_bytes=None, **kw):
+        super().__init__(**kw)
+        self.required_eol = required_eol
+        self.short_write_bytes = short_write_bytes
+
+    def write(self, data: bytes) -> int:
+        if self.short_write_bytes is not None and data.startswith(b"km.move"):
+            return self.short_write_bytes
+        self.sent.append((self.baudrate, bytes(data)))
+        if self.mode == "quiet" or not data.endswith(self.required_eol):
+            return len(data)
+        text = data.decode("ascii", errors="ignore").strip()
+        if text == "km.version()":
+            self._rx.extend(b"km.MAKCU\r\n>>> ")
+        elif text.startswith("km."):
+            self._rx.extend(b">>> ")
+        return len(data)
+
+
+class TestAuditRegressionFixes(unittest.TestCase):
+    def test_makcu_auto_port_rejects_quiet_unverified_and_handles_short_write_eol_rx(self):
+        ports = [SimpleNamespace(device="COM9", description="USB-SERIAL CH340", hwid="VID_1A86&PID_7523", vid=0x1A86, pid=0x7523)]
+
+        # 1. port='auto' must refuse silent/unresponsive CH340 devices instead of false-connecting.
+        dev_auto = MakcuMouse(
+            MakcuConfig(port="auto", baudrate=MAKCU_DEFAULT_BAUD),
+            serial_factory=lambda **kw: _FakeSerial(mode="quiet", **kw),
+            port_lister=lambda: ports,
+            auto_connect=True,
+        )
+        self.assertFalse(dev_auto.is_connected)
+        self.assertIsNone(dev_auto.connected_port)
+
+        # 2. Explicit COM port still allows custom quiet firmware fallback.
+        dev_quiet = MakcuMouse(
+            MakcuConfig(port="COM9", baudrate=MAKCU_DEFAULT_BAUD, auto_baud=False),
+            serial_factory=lambda **kw: _FakeSerial(mode="quiet", **kw),
+            auto_connect=True,
+        )
+        self.assertTrue(dev_quiet.is_connected)
+        self.assertEqual(dev_quiet.connected_port, "COM9")
+        dev_quiet.close()
+
+        # 3. line_ending='auto' probes CR fallback when device rejects CRLF, and caches CR.
+        holder: list[_StrictEolSerial] = []
+        dev_eol = MakcuMouse(
+            MakcuConfig(port="COM5", baudrate=MAKCU_DEFAULT_BAUD, auto_baud=False, line_ending="auto"),
+            serial_factory=lambda **kw: (holder.append(_StrictEolSerial(required_eol=b"\r", mode="v4_4m", **kw)) or holder[-1]),
+            auto_connect=True,
+        )
+        self.assertTrue(dev_eol.is_connected)
+        ser = holder[-1]
+        ser.sent.clear()
+        self.assertTrue(dev_eol.move(5, -3))
+        self.assertEqual([p for _, p in ser.sent], [b"km.move(5,-3)\r"])
+
+        # 4. Updating line_ending resets cooldown so immediate reconnect succeeds cleanly.
+        self.assertTrue(dev_eol.update_config(MakcuConfig(port="COM5", baudrate=MAKCU_DEFAULT_BAUD, auto_baud=False, line_ending="lf")))
+        self.assertEqual(dev_eol._last_connect_attempt, 0.0)
+        self.assertFalse(dev_eol.is_connected)
+
+        # 5. Reconnect with normal firmware verifies periodic RX drain & short-write disconnection.
+        holder2: list[_StrictEolSerial] = []
+        dev_io = MakcuMouse(
+            MakcuConfig(port="COM5", baudrate=MAKCU_DEFAULT_BAUD, auto_baud=False, line_ending="crlf"),
+            serial_factory=lambda **kw: (holder2.append(_StrictEolSerial(required_eol=b"\r\n", mode="v4_4m", **kw)) or holder2[-1]),
+            auto_connect=True,
+        )
+        ser2 = holder2[-1]
+        for _ in range(28):
+            self.assertTrue(dev_io.move(1, 0))
+        self.assertLessEqual(ser2.in_waiting, 32)
+        ser2.short_write_bytes = 4
+        self.assertFalse(dev_io.move(10, 10))
+        self.assertFalse(dev_io.is_connected)
+
+    def test_shooting_tracks_backend_and_press_failure(self):
+        saved = {k: sys.modules.get(k) for k in ("logic.platform", "logic.makcu", "logic.ghub", "logic.arduino", "logic.shooting")}
+        try:
+            events: list[str] = []
+            fake_makcu = SimpleNamespace(
+                is_connected=True,
+                _allow_press=False,
+                press=lambda btn="left": (events.append(f"makcu_press:{btn}") or fake_makcu._allow_press) if fake_makcu._allow_press else (events.append("makcu_press_fail") and False),
+                release=lambda btn="left": (events.append(f"makcu_release:{btn}") or True),
+            )
+            fake_platform_mod = ModuleType("logic.platform")
+            fake_platform_mod.input_backend = SimpleNamespace(
+                left_down=lambda: (events.append("native_press") or True),
+                left_up=lambda: (events.append("native_release") or True),
+            )
+            fake_makcu_mod = ModuleType("logic.makcu")
+            fake_makcu_mod.get_makcu = lambda *a, **k: fake_makcu
+
+            sys.modules["logic.platform"] = fake_platform_mod
+            sys.modules["logic.makcu"] = fake_makcu_mod
+            sys.modules.pop("logic.shooting", None)
+
+            from logic.config_watcher import cfg
+            orig = (cfg.mouse_auto_aim, cfg.auto_shoot, cfg.triggerbot, cfg.makcu_shoot, cfg.mouse_ghub, cfg.mouse_rzr, cfg.arduino_shoot)
+            cfg.mouse_auto_aim = False
+            cfg.auto_shoot = True
+            cfg.triggerbot = True
+            cfg.makcu_shoot = True
+            cfg.mouse_ghub = False
+            cfg.mouse_rzr = False
+            cfg.arduino_shoot = False
+
+            import logic.shooting as shooting_mod
+            sh = shooting_mod.shooting
+            try:
+                # 1. Failed MAKCU press must not lock button_pressed=True.
+                sh.shoot(True, True)
+                self.assertFalse(sh.button_pressed)
+                self.assertIn("makcu_press_fail", events)
+
+                # 2. Once MAKCU succeeds, press succeeds and remembers makcu backend.
+                fake_makcu._allow_press = True
+                sh.shoot(True, True)
+                self.assertTrue(sh.button_pressed)
+                self.assertEqual(sh._pressed_backend, "makcu")
+
+                # 3. Switching config off MAKCU before stopping must STILL release MAKCU, not native!
+                cfg.makcu_shoot = False
+                sh.shoot(False, False)
+                self.assertFalse(sh.button_pressed)
+                self.assertEqual(events[-1], "makcu_release:left")
+                self.assertNotIn("native_release", events)
+
+                # 4. stop() releases held button on exit.
+                sh.shoot(True, True)
+                self.assertTrue(sh.button_pressed)
+                sh.stop()
+                self.assertEqual(events[-1], "native_release")
+            finally:
+                sh.stop()
+                cfg.mouse_auto_aim, cfg.auto_shoot, cfg.triggerbot, cfg.makcu_shoot, cfg.mouse_ghub, cfg.mouse_rzr, cfg.arduino_shoot = orig
+        finally:
+            sys.modules.pop("logic.shooting", None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_rollback_camera_preserves_subpixel_pending_remainder(self):
+        ctrl = AimController(AimParameters(
+            mode="angular", yaw_deg_per_count=0.022, sensitivity=1.0,
+            horizontal_fov_deg=106.26, monitor_width=1920, monitor_height=1080,
+            capture_width=320, capture_height=320,
+        ))
+        # Frame 1 establishes track_id=1.
+        out1 = ctrl.process(175.0, 160.0, 1, timestamp=0.0, active=True)
+        self.assertGreater(out1.move_x, 0)
+        # Frame 2 starts with accumulated fractional remainder; backend send fails on large step.
+        ctrl.pending_x = 0.2047
+        ctrl.pending_y = -0.15
+        prev_cam_x = ctrl.camera_angle_x
+        out2 = ctrl.process(260.0, 160.0, 1, timestamp=1.0 / 60.0, active=True)
+        self.assertGreater(out2.move_x, 20)
+        ctrl.rollback_camera(out2.move_x, out2.move_y)
+        self.assertAlmostEqual(ctrl.pending_x, 0.2047, places=6)
+        self.assertAlmostEqual(ctrl.pending_y, -0.15, places=6)
+        self.assertAlmostEqual(ctrl.camera_angle_x, prev_cam_x, places=6)
+
+    def test_selector_keeps_isolated_peeking_head_even_when_distant_body_exists(self):
+        sel = TargetSelector(SelectorConfig(center_x=160.0, center_y=160.0, capture_width=320, capture_height=320))
+        far_body = Candidate(0, x=280.0, y=160.0, w=36, h=90, cls=0, confidence=0.92, track_id=1, xyxy=(262, 115, 298, 205))
+        peeking_head = Candidate(1, x=160.0, y=150.0, w=16, h=16, cls=1, confidence=0.88, track_id=2, xyxy=(152, 142, 168, 158))
+        chosen = sel.select([far_body, peeking_head], now=1.0)
+        self.assertIsNotNone(chosen)
+        self.assertEqual(chosen.index, 1)
+        self.assertEqual(chosen.aim_part, "head")
+
+    def test_team_filter_upper_edge_head_and_isolated_ally_head(self):
+        img = np.full((320, 320, 3), 30, dtype=np.uint8)
+        # Ally 1: cyan overhead above chest-cropped body whose head centre hcy=118 is above by1=120.
+        img[90:104, 150:170] = (210, 235, 30)
+        # Ally 2: isolated head at (60, 120, 76, 136) with no body detection, cyan overhead chevron above.
+        img[92:106, 56:80] = (210, 235, 30)
+        # Isolated enemy head against neutral background at (250, 120, 266, 136).
+        boxes = [
+            [140, 120, 180, 220],  # 0: Ally body cropped at neck
+            [152, 110, 168, 126],  # 1: Ally head slightly above by1
+            [60, 120, 76, 136],    # 2: Isolated ally head
+            [250, 120, 266, 136],  # 3: Isolated neutral/enemy peeking head
+        ]
+        classes = [0, 1, 1, 1]
+        suppressed = filter_ally_and_viewmodel_indices(
+            boxes, classes, img, mode="cs2_ally_overhead", filter_viewmodel=False
+        )
+        self.assertEqual(suppressed, {0, 1, 2})
+
+    def test_pipeline_disable_tracker_keeps_stable_fallback_id_across_box_reorder(self):
+        pipe = AimPipeline()
+        cfg_nt = SimpleNamespace(
+            disable_headshot=False, hideout_targets=False, body_y_offset=0.1,
+            AI_conf=0.2, aim_visibility_mode="off", aim_visibility_iou=0.15,
+            aim_tracker_required=False, aim_track_max_gap_ms=150.0,
+            mouse_lock_target=False, aim_head_hold_ms=180.0, disable_tracker=True,
+        )
+        # Frame 1: target A is index 0, decoy B is index 1.
+        r1 = pipe.process_detections([[152, 140, 180, 200], [260, 140, 290, 200]], [0, 0], [0.9, 0.85], 1.0, cfg_nt, 160, 160, 320, 320)
+        # Frame 2: detector shuffles output order so A moves from index 0 to index 1.
+        r2 = pipe.process_detections([[260, 140, 290, 200], [154, 140, 182, 200]], [0, 0], [0.85, 0.9], 1.016, cfg_nt, 160, 160, 320, 320)
+        self.assertIsNotNone(r1.target)
+        self.assertIsNotNone(r2.target)
+        self.assertEqual(r1.target.track_id, r2.target.track_id)
+
+    def test_checks_rejects_conflicting_shoot_backends_and_capture_queue_preserves_timestamp(self):
+        import queue
+        import threading
+        import time
+
+        # 1. checks.Warnings() flags simultaneous arduino_shoot + makcu_shoot.
+        saved = {k: sys.modules.get(k) for k in ("torch", "logic.checks", "cv2", "mss", "screeninfo", "logic.capture")}
+        try:
+            fake_torch = ModuleType("torch")
+            fake_torch.cuda = SimpleNamespace(is_available=lambda: False, device_count=lambda: 0)
+            fake_torch.version = SimpleNamespace(cuda=None)
+            sys.modules["torch"] = fake_torch
+            sys.modules.pop("logic.checks", None)
+
+            import logic.checks as checks_mod
+            from logic.config_watcher import cfg
+
+            orig = (
+                cfg.arduino_shoot, cfg.makcu_shoot, cfg.arduino_move, cfg.makcu_move,
+                cfg.mouse_ghub, cfg.mouse_rzr, cfg.capture_fps, cfg.show_window,
+            )
+            try:
+                cfg.arduino_move = False
+                cfg.makcu_move = False
+                cfg.mouse_ghub = False
+                cfg.mouse_rzr = False
+                cfg.arduino_shoot = True
+                cfg.makcu_shoot = True
+                cfg.capture_fps = 60
+                cfg.show_window = False
+                with self.assertRaises(ValueError):
+                    checks_mod.Warnings()
+            finally:
+                (
+                    cfg.arduino_shoot, cfg.makcu_shoot, cfg.arduino_move, cfg.makcu_move,
+                    cfg.mouse_ghub, cfg.mouse_rzr, cfg.capture_fps, cfg.show_window,
+                ) = orig
+
+            # 2. Capture queue mode preserves original publish timestamp instead of dequeue time.
+            sys.modules["cv2"] = ModuleType("cv2")
+            sys.modules["mss"] = ModuleType("mss")
+            fake_screeninfo = ModuleType("screeninfo")
+            fake_screeninfo.get_monitors = lambda: []
+            sys.modules["screeninfo"] = fake_screeninfo
+            fake_cap = ModuleType("logic.capture")
+
+            cap_spec = (pathlib.Path(__file__).resolve().parent.parent / "logic" / "capture.py").read_text(encoding="utf-8")
+            # Evaluate Capture class cleanly by stubbing top-level singleton instantiation lines.
+            ns: dict = {}
+            head = cap_spec.split("\ncapture = Capture()")[0]
+            exec(compile(head, "logic/capture.py", "exec"), ns)
+            CaptureCls = ns["Capture"]
+
+            c = object.__new__(CaptureCls)
+            c.running = True
+            c._publish_mode = "queue"
+            c.frame_queue = queue.Queue(maxsize=2)
+            c._frame_lock = threading.Lock()
+            c._frame_cond = threading.Condition(c._frame_lock)
+            c._latest_frame = None
+            c._latest_frame_id = 0
+            c._latest_frame_time = None
+            c._latest_frame_shape = None
+            c._last_frame_id = 0
+            c._capture_times = []
+
+            dummy_frame = np.zeros((16, 16, 3), dtype=np.uint8)
+            before = time.perf_counter()
+            c._publish_frame(dummy_frame)
+            after_pub = time.perf_counter()
+            time.sleep(0.03)
+            out_frame, out_ts = c.get_frame_with_time()
+            self.assertIsNotNone(out_frame)
+            self.assertIsNotNone(out_ts)
+            self.assertGreaterEqual(out_ts, before)
+            self.assertLessEqual(out_ts, after_pub + 0.002)
+        finally:
+            sys.modules.pop("logic.checks", None)
+            sys.modules.pop("logic.capture", None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_ghub_detects_silent_ioctl_drop_and_falls_back_to_sendinput(self):
+        saved = sys.modules.get("logic.ghub")
+        try:
+            sys.modules.pop("logic.ghub", None)
+            ghub_path = pathlib.Path(__file__).resolve().parent.parent / "logic" / "ghub.py"
+            ghub_spec = ghub_path.read_text(encoding="utf-8")
+            ns: dict = {"__file__": str(ghub_path)}
+            head = ghub_spec.split("\ngHub = GhubMouse()")[0]
+            exec(compile(head, "logic/ghub.py", "exec"), ns)
+            GhubMouseCls = ns["GhubMouse"]
+
+            moves_sent: list[tuple[int, int]] = []
+            closed_count = [0]
+
+            class _FakeFunc:
+                def __init__(self, fn):
+                    self._fn = fn
+                    self.argtypes = []
+                    self.restype = None
+
+                def __call__(self, *args):
+                    return self._fn(*args)
+
+            class _FakeDll:
+                def __init__(self, cursor_moves: bool):
+                    self._cursor_moves = cursor_moves
+                    self._cur_x = 500
+                    self.mouse_open = _FakeFunc(lambda: 1)
+                    self.moveR = _FakeFunc(self._do_move)
+                    self.press = _FakeFunc(lambda k: 1)
+                    self.release = _FakeFunc(lambda: 1)
+                    self.mouse_close = _FakeFunc(lambda: closed_count.__setitem__(0, closed_count[0] + 1) or 1)
+
+                def _do_move(self, dx, dy):
+                    moves_sent.append((int(dx), int(dy)))
+                    if self._cursor_moves:
+                        self._cur_x += int(dx)
+                    return 1
+
+            # Case A: LGHUB 2026.x returns mouse_open()=1 and moveR()=1, but cursor doesn't move -> fallback SendInput!
+            fake_broken = _FakeDll(cursor_moves=False)
+            ns["CDLL"] = lambda *_a, **_kw: fake_broken
+
+            def _fake_get_cursor(pt_ptr):
+                pt_obj = pt_ptr._obj
+                pt_obj.x = fake_broken._cur_x
+                pt_obj.y = 500
+                return 1
+
+            ns["windll"] = SimpleNamespace(user32=SimpleNamespace(GetCursorPos=_fake_get_cursor))
+            dev_broken = GhubMouseCls(verify_move=True)
+            self.assertEqual(dev_broken.gmok, 0)
+            self.assertTrue(dev_broken.ioctl_dropped)
+            self.assertEqual(closed_count[0], 1)
+
+            # Case B: Legacy compatible LGHUB actually moves cursor -> stays gmok=1 and restores pointer!
+            moves_sent.clear()
+            fake_ok = _FakeDll(cursor_moves=True)
+            ns["CDLL"] = lambda *_a, **_kw: fake_ok
+            ns["windll"] = SimpleNamespace(user32=SimpleNamespace(GetCursorPos=lambda pt_ptr: (
+                setattr(pt_ptr._obj, "x", fake_ok._cur_x) or setattr(pt_ptr._obj, "y", 500) or 1
+            )))
+            dev_ok = GhubMouseCls(verify_move=True)
+            self.assertEqual(dev_ok.gmok, 1)
+            self.assertFalse(dev_ok.ioctl_dropped)
+            self.assertEqual(fake_ok._cur_x, 500)
+            self.assertEqual(len(moves_sent), 2)
+        finally:
+            sys.modules.pop("logic.ghub", None)
+            if saved is not None:
+                sys.modules["logic.ghub"] = saved
+
+    def test_window_title_and_exe_skips_self_pid_and_uses_sendmessagetimeout_fallback(self):
+        import ctypes
+        import os
+        from unittest.mock import patch
+        import logic.game_profiles as gp
+
+        class _FakeFn:
+            def __init__(self, fn):
+                self._fn = fn
+                self.argtypes = []
+                self.restype = None
+
+            def __call__(self, *args):
+                return self._fn(*args)
+
+        target_pid = [os.getpid()]
+        open_calls = []
+        close_calls = []
+        smt_calls = []
+        fake_exe = [""]
+
+        def _get_tid_pid(hwnd, pid_ptr):
+            pid_ptr._obj.value = target_pid[0]
+            return 1
+
+        def _open_proc(access, inherit, pid):
+            open_calls.append(pid)
+            return 42 if fake_exe[0] else 0
+
+        def _query_img(handle, flags, buf, size_ptr):
+            buf.value = fake_exe[0]
+            return 1 if fake_exe[0] else 0
+
+        def _close_handle(handle):
+            close_calls.append(handle)
+            return 1
+
+        def _send_msg_timeout(hwnd, msg, wparam, buf, flags, timeout_ms, out_ptr):
+            smt_calls.append((hwnd, msg, flags, timeout_ms))
+            buf.value = "Counter-Strike 2"
+            out_ptr._obj.value = len("Counter-Strike 2")
+            return 1
+
+        fake_windll = SimpleNamespace(
+            user32=SimpleNamespace(
+                GetForegroundWindow=_FakeFn(lambda: 1234),
+                GetWindowThreadProcessId=_FakeFn(_get_tid_pid),
+                SendMessageTimeoutW=_FakeFn(_send_msg_timeout),
+            ),
+            kernel32=SimpleNamespace(
+                OpenProcess=_FakeFn(_open_proc),
+                QueryFullProcessImageNameW=_FakeFn(_query_img),
+                CloseHandle=_FakeFn(_close_handle),
+            ),
+        )
+
+        with patch.object(gp.platform, "system", return_value="Windows"), patch.object(
+            gp.ctypes, "windll", fake_windll, create=True
+        ):
+            # Case A: Self PID -> immediate skip, zero OpenProcess / SendMessageTimeoutW calls
+            target_pid[0] = os.getpid()
+            self.assertEqual(gp._window_title_and_exe(), ("", ""))
+            self.assertEqual(open_calls, [])
+            self.assertEqual(smt_calls, [])
+
+            # Case B: Foreign elevated PID (OpenProcess=0) -> non-blocking SendMessageTimeoutW fallback
+            target_pid[0] = os.getpid() + 9999
+            fake_exe[0] = ""
+            title, exe = gp._window_title_and_exe()
+            self.assertEqual((title, exe), ("Counter-Strike 2", ""))
+            self.assertEqual(len(smt_calls), 1)
+            self.assertEqual(smt_calls[0][1:], (0x000D, 0x0002, 40))
+            self.assertEqual(gp.match_game_from_window(title, exe), "cs2")
+
+            # Case C: Foreign readable PID -> exe resolved, Handle closed, SendMessageTimeoutW skipped
+            fake_exe[0] = r"C:\Games\Overwatch.exe"
+            title, exe = gp._window_title_and_exe()
+            self.assertEqual((title, exe), ("", r"C:\Games\Overwatch.exe"))
+            self.assertEqual(close_calls, [42])
+            self.assertEqual(len(smt_calls), 1)
+            self.assertEqual(gp.match_game_from_window(title, exe), "ow2")
+
+
 if __name__ == "__main__":
     unittest.main()

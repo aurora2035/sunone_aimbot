@@ -65,6 +65,14 @@ def normalize_line_ending(mode: str) -> bytes:
     return LINE_ENDINGS.get(str(mode or "auto").strip().lower(), b"\r\n")
 
 
+def candidate_line_endings(mode: str) -> list[bytes]:
+    """Return ordered candidate EOL sequences for handshake negotiation."""
+    norm = str(mode or "auto").strip().lower()
+    if norm == "auto":
+        return [b"\r\n", b"\r", b"\n"]
+    return [LINE_ENDINGS.get(norm, b"\r\n")]
+
+
 def _extract_com_number(port_name: str) -> Optional[int]:
     m = re.match(r"^COM(\d+)$", str(port_name or "").strip(), re.IGNORECASE)
     return int(m.group(1)) if m else None
@@ -161,7 +169,8 @@ class MakcuMouse:
         self._pressed_buttons: set[str] = set()
         self._last_connect_attempt: float = 0.0
         self._reconnect_cooldown_s: float = 1.2
-        self._rx_bytes_since_drain: int = 0
+        self._cmds_since_drain: int = 0
+        self._negotiated_eol: Optional[bytes] = None
         self._warned_high_com: bool = False
 
         if auto_connect:
@@ -187,18 +196,30 @@ class MakcuMouse:
         with self._lock:
             return self._firmware_version
 
+    def _effective_eol(self) -> bytes:
+        mode = str(self.config.line_ending or "auto").strip().lower()
+        if mode == "auto" and self._negotiated_eol is not None:
+            return self._negotiated_eol
+        return normalize_line_ending(mode)
+
     def update_config(self, config: MakcuConfig) -> bool:
-        """Apply new config; reconnect only when serial port or link parameters changed."""
+        """Apply new config; reconnect and reset cooldown when link parameters changed."""
         with self._lock:
+            old_eol = str(self.config.line_ending or "auto").strip().lower()
+            new_eol = str(config.line_ending or "auto").strip().lower()
             link_changed = (
                 str(config.port).strip() != str(self.config.port).strip()
                 or int(config.baudrate) != int(self.config.baudrate)
                 or bool(config.auto_baud) != bool(self.config.auto_baud)
+                or old_eol != new_eol
             )
             self.config = config
-            if link_changed and self.is_connected:
-                self.close()
-                return True
+            if link_changed:
+                self._last_connect_attempt = 0.0
+                self._negotiated_eol = None
+                if self.is_connected:
+                    self.close()
+                    return True
             return link_changed
 
     # ------------------------------------------------------------- connection
@@ -236,8 +257,11 @@ class MakcuMouse:
     def _probe_version(self, ser: Any, eol: bytes, wait_s: float = 0.04) -> tuple[bool, str]:
         """Send ``km.version()`` and inspect response for MAKCU / km. prompt markers."""
         self._clear_rx(ser)
+        payload = b"km.version()" + eol
         try:
-            ser.write(b"km.version()" + eol)
+            written = ser.write(payload)
+            if written is not None and int(written) < len(payload):
+                return False, ""
             if hasattr(ser, "flush"):
                 ser.flush()
         except Exception:
@@ -279,52 +303,69 @@ class MakcuMouse:
         ok = ("makcu" in lower) or ("km." in lower) or (">>>" in text)
         return ok, text
 
-    def _negotiate_on_port(self, port_name: str) -> tuple[Optional[Any], int, str, bool]:
-        """Try connecting and probing MAKCU on one serial port across baudrates.
+    def _probe_with_eols(
+        self,
+        ser: Any,
+        eols: list[bytes],
+        wait_s: float = 0.04,
+    ) -> tuple[bool, str, bytes]:
+        for eol in eols:
+            ok, text = self._probe_version(ser, eol, wait_s=wait_s)
+            if ok:
+                return True, text, eol
+        return False, "", eols[0]
 
-        Returns ``(serial_obj, active_baud, version_text, verified_handshake)``.
+    def _negotiate_on_port(self, port_name: str) -> tuple[Optional[Any], int, str, bool, bytes]:
+        """Try connecting and probing MAKCU on one serial port across baudrates & line endings.
+
+        Returns ``(serial_obj, active_baud, version_text, verified_handshake, eol)``.
         """
         target_baud = int(self.config.baudrate or MAKCU_DEFAULT_BAUD)
         if target_baud <= 0:
             target_baud = MAKCU_DEFAULT_BAUD
-        eol = normalize_line_ending(self.config.line_ending)
+        eols = candidate_line_endings(self.config.line_ending)
 
         ser: Any = None
         try:
             ser = self._open_port(port_name, target_baud)
         except Exception as exc:
             logger.debug("[MAKCU] Failed opening %s at %d: %s", port_name, target_baud, exc)
-            return None, target_baud, "", False
+            return None, target_baud, "", False, eols[0]
 
-        ok, ver = self._probe_version(ser, eol)
+        ok, ver, matched_eol = self._probe_with_eols(ser, eols)
         if ok:
-            return ser, target_baud, ver, True
+            return ser, target_baud, ver, True, matched_eol
 
         if not self.config.auto_baud:
-            return ser, target_baud, ver, False
+            return ser, target_baud, ver, False, eols[0]
 
         alt_baud = MAKCU_FALLBACK_BAUD if target_baud != MAKCU_FALLBACK_BAUD else MAKCU_DEFAULT_BAUD
         self._set_baud(ser, alt_baud)
-        ok_alt, ver_alt = self._probe_version(ser, eol)
+        ok_alt, ver_alt, matched_eol = self._probe_with_eols(ser, eols)
         if not ok_alt:
             # Neither rate replied to km.version(); revert to requested baudrate and keep available as unverified.
             self._set_baud(ser, target_baud)
-            return ser, target_baud, "", False
+            return ser, target_baud, "", False, eols[0]
+
+        reordered_eols = [matched_eol] + [e for e in eols if e != matched_eol]
 
         # Port answered at alt_baud! Attempt upgrade to target_baud if user wants 4M.
         if target_baud == MAKCU_DEFAULT_BAUD and alt_baud == MAKCU_FALLBACK_BAUD:
             # Try V4 text baud switch first (`km.baud(4000000)`).
             try:
                 self._clear_rx(ser)
-                ser.write(f"km.baud({MAKCU_DEFAULT_BAUD})".encode("ascii") + eol)
+                cmd = f"km.baud({MAKCU_DEFAULT_BAUD})".encode("ascii") + matched_eol
+                written = ser.write(cmd)
+                if written is not None and int(written) < len(cmd):
+                    raise OSError(f"Serial short write ({written}/{len(cmd)} bytes)")
                 if hasattr(ser, "flush"):
                     ser.flush()
                 time.sleep(0.03)
                 self._set_baud(ser, MAKCU_DEFAULT_BAUD)
-                ok_v4, ver_v4 = self._probe_version(ser, eol)
+                ok_v4, ver_v4, eol_v4 = self._probe_with_eols(ser, reordered_eols)
                 if ok_v4:
                     logger.info("[MAKCU] Switched firmware baudrate to %d via km.baud().", MAKCU_DEFAULT_BAUD)
-                    return ser, MAKCU_DEFAULT_BAUD, ver_v4 or ver_alt, True
+                    return ser, MAKCU_DEFAULT_BAUD, ver_v4 or ver_alt, True, eol_v4
             except Exception:
                 pass
 
@@ -332,15 +373,17 @@ class MakcuMouse:
             try:
                 self._set_baud(ser, MAKCU_FALLBACK_BAUD)
                 self._clear_rx(ser)
-                ser.write(MAKCU_LEGACY_4M_FRAME)
+                written = ser.write(MAKCU_LEGACY_4M_FRAME)
+                if written is not None and int(written) < len(MAKCU_LEGACY_4M_FRAME):
+                    raise OSError(f"Serial short write ({written}/{len(MAKCU_LEGACY_4M_FRAME)} bytes)")
                 if hasattr(ser, "flush"):
                     ser.flush()
                 time.sleep(0.05)
                 self._set_baud(ser, MAKCU_DEFAULT_BAUD)
-                ok_leg, ver_leg = self._probe_version(ser, eol)
+                ok_leg, ver_leg, eol_leg = self._probe_with_eols(ser, reordered_eols)
                 if ok_leg:
                     logger.info("[MAKCU] Switched firmware baudrate to %d via legacy binary frame.", MAKCU_DEFAULT_BAUD)
-                    return ser, MAKCU_DEFAULT_BAUD, ver_leg or ver_alt, True
+                    return ser, MAKCU_DEFAULT_BAUD, ver_leg or ver_alt, True, eol_leg
             except Exception:
                 pass
 
@@ -351,26 +394,29 @@ class MakcuMouse:
                 "continuing at 115200 (or press USB1-side button 4 times / 1s to enable 4M mode).",
                 port_name,
             )
-            return ser, MAKCU_FALLBACK_BAUD, ver_alt, True
+            return ser, MAKCU_FALLBACK_BAUD, ver_alt, True, matched_eol
 
         # Device is running 4M while config asked for 115200: optionally switch or stay at 4M.
         if alt_baud == MAKCU_DEFAULT_BAUD and target_baud == MAKCU_FALLBACK_BAUD:
             try:
                 self._clear_rx(ser)
-                ser.write(f"km.baud({MAKCU_FALLBACK_BAUD})".encode("ascii") + eol)
+                cmd = f"km.baud({MAKCU_FALLBACK_BAUD})".encode("ascii") + matched_eol
+                written = ser.write(cmd)
+                if written is not None and int(written) < len(cmd):
+                    raise OSError(f"Serial short write ({written}/{len(cmd)} bytes)")
                 if hasattr(ser, "flush"):
                     ser.flush()
                 time.sleep(0.03)
                 self._set_baud(ser, MAKCU_FALLBACK_BAUD)
-                ok_down, ver_down = self._probe_version(ser, eol)
+                ok_down, ver_down, eol_down = self._probe_with_eols(ser, reordered_eols)
                 if ok_down:
-                    return ser, MAKCU_FALLBACK_BAUD, ver_down or ver_alt, True
+                    return ser, MAKCU_FALLBACK_BAUD, ver_down or ver_alt, True, eol_down
             except Exception:
                 pass
             self._set_baud(ser, MAKCU_DEFAULT_BAUD)
-            return ser, MAKCU_DEFAULT_BAUD, ver_alt, True
+            return ser, MAKCU_DEFAULT_BAUD, ver_alt, True, matched_eol
 
-        return ser, alt_baud, ver_alt, True
+        return ser, alt_baud, ver_alt, True, matched_eol
 
     def connect(self, force: bool = False) -> bool:
         with self._lock:
@@ -383,8 +429,9 @@ class MakcuMouse:
             self._last_connect_attempt = now
 
             configured = str(self.config.port or "auto").strip()
+            is_explicit_port = configured.lower() != "auto"
             candidate_ports: list[str] = []
-            if configured.lower() != "auto":
+            if is_explicit_port:
                 candidate_ports = [configured]
             else:
                 ranked = list_candidate_ports(self._port_lister)
@@ -397,9 +444,9 @@ class MakcuMouse:
                 )
                 return False
 
-            fallback_candidate: Optional[tuple[Any, int, str, str]] = None
+            fallback_candidate: Optional[tuple[Any, int, str, str, bytes]] = None
             for port_name in candidate_ports:
-                ser, baud, ver, verified = self._negotiate_on_port(port_name)
+                ser, baud, ver, verified, matched_eol = self._negotiate_on_port(port_name)
                 if ser is None:
                     continue
                 if verified:
@@ -408,10 +455,10 @@ class MakcuMouse:
                             fallback_candidate[0].close()
                         except Exception:
                             pass
-                    self._finish_connect(ser, port_name, baud, ver, verified=True)
+                    self._finish_connect(ser, port_name, baud, ver, verified=True, eol=matched_eol)
                     return True
-                if fallback_candidate is None:
-                    fallback_candidate = (ser, baud, ver, port_name)
+                if is_explicit_port and fallback_candidate is None:
+                    fallback_candidate = (ser, baud, ver, port_name, matched_eol)
                 else:
                     try:
                         ser.close()
@@ -419,19 +466,35 @@ class MakcuMouse:
                         pass
 
             if fallback_candidate is not None:
-                ser, baud, ver, port_name = fallback_candidate
-                self._finish_connect(ser, port_name, baud, ver, verified=False)
+                ser, baud, ver, port_name, matched_eol = fallback_candidate
+                self._finish_connect(ser, port_name, baud, ver, verified=False, eol=matched_eol)
                 return True
 
-            logger.error("[MAKCU] Failed to open any candidate serial port: %s", ", ".join(candidate_ports))
+            if is_explicit_port:
+                logger.error("[MAKCU] Failed to open serial port: %s", ", ".join(candidate_ports))
+            else:
+                logger.error(
+                    "[MAKCU] Scanned candidate ports (%s) but none answered km.version(); "
+                    "refusing to connect to unverified serial device (set explicit COMx if custom quiet firmware).",
+                    ", ".join(candidate_ports),
+                )
             return False
 
-    def _finish_connect(self, ser: Any, port_name: str, baud: int, ver: str, verified: bool) -> None:
+    def _finish_connect(
+        self,
+        ser: Any,
+        port_name: str,
+        baud: int,
+        ver: str,
+        verified: bool,
+        eol: Optional[bytes] = None,
+    ) -> None:
         self._serial = ser
         self._connected_port = port_name
         self._active_baud = int(baud)
         self._firmware_version = ver.splitlines()[0].strip() if ver else ""
-        self._rx_bytes_since_drain = 0
+        self._cmds_since_drain = 0
+        self._negotiated_eol = eol if verified else None
 
         com_num = _extract_com_number(port_name)
         if com_num is not None and com_num >= 10 and not self._warned_high_com:
@@ -494,10 +557,10 @@ class MakcuMouse:
             return
         try:
             waiting = int(getattr(ser, "in_waiting", 0) or 0)
-            if waiting >= 128 or self._rx_bytes_since_drain >= 48:
+            if waiting >= 32 or self._cmds_since_drain >= 12:
                 if waiting > 0:
                     ser.read(waiting)
-                self._rx_bytes_since_drain = 0
+                self._cmds_since_drain = 0
         except Exception:
             pass
 
@@ -509,10 +572,12 @@ class MakcuMouse:
             if ser is None:
                 return False
             self._drain_rx_if_needed()
-            payload = cmd.encode("ascii") + normalize_line_ending(self.config.line_ending)
+            payload = cmd.encode("ascii") + self._effective_eol()
             try:
-                ser.write(payload)
-                self._rx_bytes_since_drain += 1
+                written = ser.write(payload)
+                if written is not None and int(written) < len(payload):
+                    raise OSError(f"Serial short write ({written}/{len(payload)} bytes)")
+                self._cmds_since_drain += 1
                 return True
             except Exception as exc:
                 logger.error("[MAKCU] Serial write failed (%s): %s", self._connected_port, exc)

@@ -116,10 +116,16 @@ class MouseThread:
             from logic.ghub import gHub
             self.ghub = gHub
             if not getattr(self.ghub, "gmok", False) and not self._warned_ghub_fallback:
-                logger.warning(
-                    "[Mouse] mouse_ghub=True but ghub_mouse.dll failed to open LGHUB device; "
-                    "falling back to Win32 SendInput (higher anti-cheat risk)."
-                )
+                if getattr(self.ghub, "ioctl_dropped", False):
+                    logger.warning(
+                        "[Mouse] mouse_ghub=True, LGHUB (2022+/2026.x) dropped ghub_mouse.dll IOCTL; "
+                        "using Win32 SendInput fallback so mouse moves still work while waiting for MAKCU."
+                    )
+                else:
+                    logger.warning(
+                        "[Mouse] mouse_ghub=True but ghub_mouse.dll failed to open LGHUB device; "
+                        "falling back to Win32 SendInput (higher anti-cheat risk)."
+                    )
                 self._warned_ghub_fallback = True
 
         if cfg.mouse_rzr and self.rzr is None:
@@ -156,8 +162,11 @@ class MouseThread:
             self._log_effective_parameters()
         self.setup_hardware()
 
-    def notify_no_target(self, timestamp=None, grace_ms=None):
-        """Forget target identity once missing longer than the grace window."""
+    def notify_no_target(self, timestamp=None, grace_ms=None) -> bool:
+        """Forget target identity once missing longer than the grace window.
+
+        Returns True while still inside the dropout grace hold window.
+        """
         now = time.perf_counter() if timestamp is None else float(timestamp)
         eff_grace = float(getattr(cfg, "aim_lost_grace_ms", 80.0)) if grace_ms is None else float(grace_ms)
         if (
@@ -166,9 +175,11 @@ class MouseThread:
             and eff_grace > 0.0
             and (now - self._last_target_seen_at) * 1000.0 <= eff_grace
         ):
-            return
+            return True
         self._last_target_seen_at = None
+        self.bScope = False
         self.controller.clear_target()
+        return False
 
     def is_aim_active(self) -> bool:
         return bool(cfg.mouse_auto_aim or self.get_shooting_key_state())
@@ -249,10 +260,19 @@ class MouseThread:
         # ghub_mouse.dll packs dx/dy into signed 8-bit HID bytes (-127..127).
         # Splitting larger deltas prevents 8-bit overflow wrap-around.
         rx, ry = move_x, move_y
+        use_sendinput = not bool(getattr(self.ghub, "gmok", False))
         while rx != 0 or ry != 0:
             step_x = max(-127, min(127, rx))
             step_y = max(-127, min(127, ry))
-            if not self._call_backend(self.ghub.mouse_xy, step_x, step_y):
+            if use_sendinput:
+                try:
+                    sent = self.ghub.mouse_xy(step_x, step_y)
+                except Exception as exc:
+                    logger.error("[Mouse] GHub fallback SendInput error: %s", exc)
+                    return False
+                if sent == 0 or sent is False:
+                    return False
+            elif not self._call_backend(self.ghub.mouse_xy, step_x, step_y):
                 return False
             rx -= step_x
             ry -= step_y

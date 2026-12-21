@@ -614,6 +614,7 @@ function App() {
           { key: "bettercam_monitor_id", label: "Bettercam monitor ID", type: "number", step: 1, advanced: true, visible: config.capture_method === "bettercam" },
           { key: "bettercam_gpu_id", label: "Bettercam GPU ID", type: "number", step: 1, advanced: true, visible: config.capture_method === "bettercam" },
           { key: "bettercam_max_buffer_len", label: "Bettercam buffer len", type: "number", min: 1, max: 64, step: 1, advanced: true, visible: config.capture_method === "bettercam", help: "Lower buffer length reduces stale frame latency (2-4 recommended)." },
+          { key: "bettercam_acquire_timeout", label: "Bettercam acquire timeout (s)", type: "number", min: 0.001, max: 0.5, step: 0.005, advanced: true, visible: config.capture_method === "bettercam", help: "Idle backoff threshold when waiting for new DXGI frames." },
           { key: "obs_camera_id", label: "OBS camera ID", type: "select", options: meta?.obs_camera_options || ["auto"], advanced: true, visible: config.capture_method === "obs" }
         ]
       },
@@ -715,6 +716,8 @@ function App() {
           { key: "aim_humanize", label: "Humanize trajectory", type: "bool", advanced: true, help: "Adds subtle reaction onset delay and mild organic curvature." },
           { key: "aim_reaction_delay_ms", label: "Reaction delay (ms)", type: "number", step: 5, min: 0, max: 400, advanced: true, visible: !!config.aim_humanize, help: "Brief onset delay after switching targets when Humanize is enabled." },
           { key: "aim_humanize_jitter", label: "Humanize curve scale", type: "number", step: 0.02, min: 0, max: 2, advanced: true, visible: !!config.aim_humanize, help: "Subtle lateral curvature during fast flicks (0.10-0.25 recommended)." },
+          { key: "monitor_width", label: "Monitor width override (0=auto)", type: "number", step: 1, min: 0, advanced: true, visible: config.aim_mode === "angular", help: "Override detected display width in pixels when using custom/stretched monitors." },
+          { key: "monitor_height", label: "Monitor height override (0=auto)", type: "number", step: 1, min: 0, advanced: true, visible: config.aim_mode === "angular", help: "Override detected display height in pixels when using custom/stretched monitors." },
           { key: "body_y_offset", label: "Body Y offset", type: "number", step: 0.01, min: -0.99, max: 0.99, help: "Vertical target shift. Start with small values." },
           { key: "hotkey_targeting", label: "Targeting keys", type: "multiselect", options: hotkeyOptions, help: "Hold one of these keys to activate targeting." },
           { key: "hotkey_exit", label: "Exit key", type: "select", options: hotkeyOptions },
