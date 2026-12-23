@@ -212,6 +212,8 @@ class TargetSelector:
         self._was_aim_active: bool = False
         self._hold_lock: Optional[_HoldLockState] = None
         self._next_hold_canonical_id: int = -1000
+        self._switch_visited: list[tuple[set[int], Optional[tuple[float, float, float, float]], float]] = []
+        self._last_target_box: Optional[tuple[float, float, float, float]] = None
 
     def update_config(self, config: SelectorConfig) -> None:
         self.config = config
@@ -229,8 +231,10 @@ class TargetSelector:
         self._was_strict_lock = False
         self._was_aim_active = False
         self._hold_lock = None
+        self._switch_visited.clear()
+        self._last_target_box = None
 
-    def _clear_strict_lock_state(self) -> None:
+    def _clear_strict_lock_state(self, clear_switch_history: bool = True) -> None:
         self._hold_lock = None
         self.last_track_id = None
         self.last_index = None
@@ -240,6 +244,9 @@ class TargetSelector:
         self._lost_at = None
         self._had_active_lock = False
         self._post_kill_hold = False
+        self._last_target_box = None
+        if clear_switch_history:
+            self._switch_visited.clear()
 
     @staticmethod
     def _hold_lock_expired(
@@ -584,6 +591,55 @@ class TargetSelector:
         self._last_alias_track_ids.clear()
         self.sticky_hits = 0
         self._had_active_lock = False
+        self._last_target_box = None
+        if not aim_active:
+            self._switch_visited.clear()
+
+    @staticmethod
+    def _matches_target_signature(
+        cand_als: set[int],
+        cbox: tuple[float, float, float, float],
+        sig_ids: set[int],
+        sig_box: Optional[tuple[float, float, float, float]],
+    ) -> bool:
+        if sig_ids and cand_als and (cand_als & sig_ids):
+            return True
+        if sig_box is None:
+            return False
+        vx1, vy1, vx2, vy2 = sig_box
+        vw = max(1.0, vx2 - vx1)
+        vh = max(1.0, vy2 - vy1)
+        vcx = 0.5 * (vx1 + vx2)
+        vcy = 0.5 * (vy1 + vy2)
+        ccx = 0.5 * (cbox[0] + cbox[2])
+        ccy = 0.5 * (cbox[1] + cbox[3])
+        iou = _box_iou(cbox, sig_box)
+        dist = math.hypot(ccx - vcx, ccy - vcy)
+        if sig_ids and cand_als:
+            return iou >= 0.55 and dist <= max(16.0, min(vw * 0.35, 28.0))
+        return iou >= 0.25 or dist <= max(24.0, min(vw * 0.55, vh * 0.30))
+
+    def _record_switch_visit(
+        self,
+        ids: set[int],
+        box: Optional[tuple[float, float, float, float]],
+        ts: float,
+    ) -> None:
+        clean_ids = {int(t) for t in ids if t is not None}
+        if not clean_ids and box is None:
+            return
+        updated: list[tuple[set[int], Optional[tuple[float, float, float, float]], float]] = []
+        for e_ids, e_box, e_ts in self._switch_visited:
+            if (clean_ids and e_ids and (clean_ids & e_ids)) or (
+                e_box is not None
+                and box is not None
+                and not (clean_ids and e_ids)
+                and (_box_iou(e_box, box) >= 0.35)
+            ):
+                continue
+            updated.append((e_ids, e_box, e_ts))
+        updated.append((clean_ids, box, ts))
+        self._switch_visited = updated[-12:]
 
     # -------------------------------------------------------------- filtering
     @staticmethod
@@ -671,12 +727,14 @@ class TargetSelector:
         aim_active: bool = False,
         strict_lock: bool = False,
         cam_shift_px: tuple[float, float] = (0.0, 0.0),
+        switch_target: bool = False,
     ) -> Optional[Candidate]:
         """Return the chosen candidate or ``None``."""
 
         c = self.config
         ts = time.monotonic() if now is None else float(now)
         strict_lock = bool(strict_lock)
+        switch_target = bool(switch_target)
         prev_was_strict = self._was_strict_lock
         prev_was_aim = self._was_aim_active
 
@@ -694,6 +752,12 @@ class TargetSelector:
             self._lost_at = None
             self._had_active_lock = False
             self._post_kill_hold = False
+            self._switch_visited.clear()
+            self._last_target_box = None
+        elif self._switch_visited:
+            self._switch_visited = [
+                item for item in self._switch_visited if 0.0 <= (ts - item[2]) <= 2.5
+            ]
 
         eff_strength = max(0.10, min(1.00, float(getattr(c, "lock_strength", 0.50))))
         eff_head_hold_ms = float(c.head_hold_ms)
@@ -715,6 +779,9 @@ class TargetSelector:
         hold_release_s = max(0.0, float(getattr(c, "hold_release_ms", 460.0)) / 1000.0)
         eligible = self._eligible(candidates)
         if not eligible:
+            if switch_target and aim_active:
+                self._clear_strict_lock_state()
+                return None
             if strict_lock and self._hold_lock is not None:
                 if not self._hold_lock_expired(self._hold_lock, ts, hold_release_s):
                     return None
@@ -969,6 +1036,9 @@ class TargetSelector:
             aim_candidates = confirmed
 
         if not aim_candidates:
+            if switch_target and aim_active:
+                self._clear_strict_lock_state()
+                return None
             if strict_lock and self._hold_lock is not None:
                 if not self._hold_lock_expired(self._hold_lock, ts, hold_release_s):
                     return None
@@ -1014,7 +1084,101 @@ class TargetSelector:
             return dist - conf_bonus - sticky_bonus - confirm_bonus + occlusion_penalty
 
         prev: Optional[Candidate] = None
-        if strict_lock:
+        if switch_target and aim_active:
+            cur_cand: Optional[Candidate] = None
+            if strict_lock and self._hold_lock is not None:
+                cur_cand = self._match_strict_hold(
+                    self._hold_lock, aim_candidates, body_box_map, alias_map, ts, cam_shift_px=cam_shift_px
+                )
+            if cur_cand is None and self.last_track_id is not None:
+                cur_cand = next((cand for cand in aim_candidates if cand.track_id == self.last_track_id), None)
+            if cur_cand is None and self._last_alias_track_ids:
+                cur_cand = next((cand for cand in aim_candidates if _aliases_for(cand) & self._last_alias_track_ids), None)
+            if cur_cand is None and self._last_target_box is not None:
+                best_box_match: Optional[Candidate] = None
+                best_iou = 0.25
+                for cand in aim_candidates:
+                    iou = _box_iou(body_box_map.get(id(cand), cand.xyxy), self._last_target_box)
+                    if iou > best_iou:
+                        best_iou = iou
+                        best_box_match = cand
+                cur_cand = best_box_match
+
+            if cur_cand is not None:
+                cur_ids = _aliases_for(cur_cand)
+                if strict_lock and self._hold_lock is not None:
+                    cur_ids |= self._hold_lock.all_ids()
+                cur_box: Optional[tuple[float, float, float, float]] = body_box_map.get(id(cur_cand), cur_cand.xyxy)
+            else:
+                cur_ids = set(self._last_alias_track_ids)
+                if self.last_track_id is not None:
+                    cur_ids.add(self.last_track_id)
+                if self._hold_lock is not None:
+                    cur_ids |= self._hold_lock.all_ids()
+                cur_box = (
+                    self._hold_lock.anchor_xyxy
+                    if (self._hold_lock is not None)
+                    else self._last_target_box
+                )
+
+            has_current = bool(cur_ids or cur_box is not None)
+            if has_current:
+                self._record_switch_visit(cur_ids, cur_box, ts)
+
+            def _is_visited(cand: Candidate) -> bool:
+                c_als = _aliases_for(cand)
+                c_box = body_box_map.get(id(cand), cand.xyxy)
+                return any(
+                    self._matches_target_signature(c_als, c_box, v_ids, v_box)
+                    for v_ids, v_box, _ in self._switch_visited
+                )
+
+            def _is_current(cand: Candidate) -> bool:
+                if not has_current:
+                    return False
+                return self._matches_target_signature(
+                    _aliases_for(cand),
+                    body_box_map.get(id(cand), cand.xyxy),
+                    cur_ids,
+                    cur_box,
+                )
+
+            switch_pool = [cand for cand in aim_candidates if not _is_visited(cand)]
+            if switch_pool:
+                chosen = min(switch_pool, key=score)
+            else:
+                wrap_pool = [cand for cand in aim_candidates if not _is_current(cand)]
+                if wrap_pool:
+                    chosen_wrap: Optional[Candidate] = None
+                    for v_ids, v_box, _ in self._switch_visited:
+                        matches = [
+                            cand for cand in wrap_pool
+                            if self._matches_target_signature(
+                                _aliases_for(cand),
+                                body_box_map.get(id(cand), cand.xyxy),
+                                v_ids,
+                                v_box,
+                            )
+                        ]
+                        if matches:
+                            chosen_wrap = min(matches, key=score)
+                            break
+                    chosen = chosen_wrap if chosen_wrap is not None else min(wrap_pool, key=score)
+                    self._switch_visited.clear()
+                    if has_current:
+                        self._record_switch_visit(cur_ids, cur_box, ts)
+                else:
+                    chosen = cur_cand if cur_cand is not None else min(aim_candidates, key=score)
+                    self._switch_visited.clear()
+
+            self._clear_strict_lock_state(clear_switch_history=False)
+            if strict_lock:
+                chosen_als = _aliases_for(chosen)
+                self._start_hold_lock(
+                    chosen, chosen_als, aim_candidates, body_box_map, alias_map, ts
+                )
+                chosen.lock_id = self._hold_lock.canonical_id
+        elif strict_lock:
             if self._hold_lock is not None:
                 chosen = self._match_strict_hold(
                     self._hold_lock, aim_candidates, body_box_map, alias_map, ts, cam_shift_px=cam_shift_px
@@ -1145,6 +1309,7 @@ class TargetSelector:
             self._last_alias_track_ids = chosen_als
         self.last_track_id = chosen.track_id
         self.last_index = chosen.index
+        self._last_target_box = body_box_map.get(id(chosen), chosen.xyxy)
         if aim_active:
             self._had_active_lock = True
             self._lost_at = None

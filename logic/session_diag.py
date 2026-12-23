@@ -319,6 +319,7 @@ class SessionDiagRecorder:
                 "arduino_move", "mouse_rzr", "mouse_auto_aim", "hideout_targets",
                 "disable_headshot", "disable_tracker", "AI_model_name",
                 "ai_model_image_size", "AI_conf", "hotkey_targeting", "hotkey_lock_track",
+                "hotkey_switch_target", "hotkey_pause",
                 "hotkey_lock_strength", "hotkey_lock_strength_down",
                 "show_window", "debug_window_scale_percent", "spawn_window_pos_x", "spawn_window_pos_y",
             )
@@ -402,6 +403,7 @@ class SessionDiagRecorder:
         strict_lock: bool,
         shooting_state: bool,
         cam_shift_px: tuple[float, float],
+        switch_target: bool = False,
         aim_output: Any = None,
         dispatch_info: Optional[dict[str, Any]] = None,
         circle_capture: Optional[bool] = None,
@@ -521,6 +523,7 @@ class SessionDiagRecorder:
             "keys": {
                 "lock_track": bool(strict_lock),
                 "targeting": bool(shooting_state),
+                "switch_target": bool(switch_target),
                 "aim_active": bool(aim_active),
                 "auto_aim": bool(getattr(cfg, "mouse_auto_aim", False)),
             },
@@ -659,6 +662,10 @@ class SessionDiagRecorder:
                         if sf <= 3:
                             shot_tag = f"seg{stats['seg_id']:03d}_f{sf:04d}_start"
                             save_raw_too = (sf == 1)
+                            self._last_shot_at = now_wall
+                        elif switch_target and (now_wall - self._last_event_shot_at) >= 0.08:
+                            shot_tag = f"seg{stats['seg_id']:03d}_f{sf:04d}_sw"
+                            self._last_event_shot_at = now_wall
                             self._last_shot_at = now_wall
                         elif is_rev and (now_wall - self._last_event_shot_at) >= 0.10:
                             shot_tag = f"seg{stats['seg_id']:03d}_f{sf:04d}_rev"

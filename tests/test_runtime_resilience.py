@@ -1382,6 +1382,328 @@ class TestMultiEnemyLockAndHotkeyRecorder(unittest.TestCase):
                 else:
                     sys.modules[k] = v
 
+    def test_auto_aim_strict_lock_and_manual_switch_target_cycles_cleanly(self):
+        from logic.target_selector import Candidate, SelectorConfig, TargetSelector
+
+        sel_cfg = SelectorConfig(
+            center_x=160.0,
+            center_y=160.0,
+            capture_width=320,
+            capture_height=320,
+            disable_headshot=True,
+            bone_mode="upper_body",
+            lock_strength=0.90,
+            hold_release_ms=300.0,
+        )
+        sel = TargetSelector(sel_cfg)
+
+        def make_enemies(positions):
+            out = []
+            for idx, (tid, cx, cy) in enumerate(positions):
+                out.append(
+                    Candidate(
+                        index=idx,
+                        x=cx,
+                        y=cy,
+                        w=36.0,
+                        h=72.0,
+                        cls=0,
+                        confidence=0.92,
+                        track_id=tid,
+                        xyxy=(cx - 18.0, cy - 36.0, cx + 18.0, cy + 36.0),
+                        hits=5,
+                    )
+                )
+            return out
+
+        # Frame 1: Auto-aim strict lock picks Enemy A closest to crosshair (160, 160).
+        scene_abc = make_enemies([(1, 162.0, 160.0), (2, 225.0, 160.0), (3, 285.0, 160.0)])
+        t1 = sel.select(scene_abc, now=1.00, aim_active=True, strict_lock=True)
+        self.assertEqual(t1.track_id, 1)
+
+        # Enemy B rushes closer to center than A, but strict lock refuses to jump without hotkey.
+        scene_b_closer = make_enemies([(1, 150.0, 160.0), (2, 161.0, 160.0), (3, 285.0, 160.0)])
+        t2 = sel.select(scene_b_closer, now=1.02, aim_active=True, strict_lock=True)
+        self.assertEqual(t2.track_id, 1)
+
+        # Press switch_target hotkey while crosshair sits dead-on A -> jumps cleanly to B.
+        scene_on_a = make_enemies([(1, 160.0, 160.0), (2, 225.0, 160.0), (3, 285.0, 160.0)])
+        t3 = sel.select(scene_on_a, now=1.10, aim_active=True, strict_lock=True, switch_target=True)
+        self.assertEqual(t3.track_id, 2)
+
+        # Subsequent hold frames stay locked on B even though A sits right on crosshair.
+        t4 = sel.select(scene_on_a, now=1.14, aim_active=True, strict_lock=True, switch_target=False)
+        self.assertEqual(t4.track_id, 2)
+
+        # Press switch_target again -> advances B -> C without ping-ponging back to A.
+        t5 = sel.select(scene_on_a, now=1.22, aim_active=True, strict_lock=True, switch_target=True)
+        self.assertEqual(t5.track_id, 3)
+
+        # Press switch_target again -> wraps around cleanly C -> A -> B -> C.
+        t6 = sel.select(scene_on_a, now=1.34, aim_active=True, strict_lock=True, switch_target=True)
+        self.assertEqual(t6.track_id, 1)
+        t7 = sel.select(scene_on_a, now=1.46, aim_active=True, strict_lock=True, switch_target=True)
+        self.assertEqual(t7.track_id, 2)
+
+        # If currently locked enemy disappears (behind wall during hold_release_ms),
+        # pressing switch immediately switches to Enemy C instead of returning None to wait.
+        scene_no_b = make_enemies([(1, 160.0, 160.0), (3, 285.0, 160.0)])
+        hold_wait = sel.select(scene_no_b, now=1.50, aim_active=True, strict_lock=True, switch_target=False)
+        self.assertIsNone(hold_wait)
+        sw_immediate = sel.select(scene_no_b, now=1.54, aim_active=True, strict_lock=True, switch_target=True)
+        self.assertIn(sw_immediate.track_id, (1, 3))
+
+        # 1v1 solo target: tapping switch must keep locking the sole enemy instead of returning None.
+        solo = make_enemies([(3, 180.0, 160.0)])
+        s1 = sel.select(solo, now=2.00, aim_active=True, strict_lock=True)
+        self.assertEqual(s1.track_id, 3)
+        s2 = sel.select(solo, now=2.10, aim_active=True, strict_lock=True, switch_target=True)
+        self.assertIsNotNone(s2)
+        self.assertEqual(s2.track_id, 3)
+
+        # Tracker disabled mode (track_id=None): spatial signature prevents switching back onto same box.
+        sel.reset()
+        no_tid = make_enemies([(None, 160.0, 160.0), (None, 245.0, 160.0)])
+        nt1 = sel.select(no_tid, now=3.00, aim_active=True, strict_lock=True)
+        self.assertAlmostEqual(nt1.x, 160.0)
+        nt2 = sel.select(no_tid, now=3.10, aim_active=True, strict_lock=True, switch_target=True)
+        self.assertAlmostEqual(nt2.x, 245.0)
+        nt3 = sel.select(no_tid, now=3.14, aim_active=True, strict_lock=True, switch_target=False)
+        self.assertAlmostEqual(nt3.x, 245.0)
+
+    def test_auto_aim_switch_trigger_makcu_uipi_and_pause_toggle_and_recorder(self):
+        import shutil
+        from unittest.mock import patch
+        from logic.makcu import MakcuConfig, MakcuMouse, MAKCU_FALLBACK_BAUD
+        from logic.hotkey_recorder import save_hotkey_to_config
+        from test_aim_suite import _FakeSerial
+        import helper_api
+
+        class _SwitchSerial(_FakeSerial):
+            def __init__(self, **kw):
+                super().__init__(**kw)
+                self.ms2_down = False
+
+            def write(self, data: bytes) -> int:
+                text = data.decode("ascii", errors="ignore").strip()
+                if text == "km.ms2()":
+                    self.sent.append((self.baudrate, bytes(data)))
+                    val = 1 if self.ms2_down else 0
+                    self._rx.extend(f"km.ms2()\n{val}\r\n>>> ".encode("ascii"))
+                    return len(data)
+                if text in {"km.left()", "km.right()", "km.middle()", "km.ms1()"}:
+                    self._rx.extend(f"{text}\n0\r\n>>> ".encode("ascii"))
+                    return len(data)
+                return super().write(data)
+
+        class _BoxList:
+            def __init__(self, xyxy_rows, cls_rows, conf_rows):
+                self.xyxy = np.asarray(xyxy_rows, dtype=np.float32)
+                self.cls = np.asarray(cls_rows, dtype=np.float32)
+                self.conf = np.asarray(conf_rows, dtype=np.float32)
+
+            def __len__(self):
+                return len(self.xyxy)
+
+        class _ResultFrame:
+            def __init__(self, xyxy_rows, cls_rows, conf_rows):
+                self.boxes = _BoxList(xyxy_rows, cls_rows, conf_rows)
+
+        ser = _SwitchSerial(port="COM5", baudrate=MAKCU_FALLBACK_BAUD, mode="v4_115200")
+        dev = MakcuMouse(
+            MakcuConfig(port="COM5", baudrate=MAKCU_FALLBACK_BAUD, auto_baud=False),
+            serial_factory=lambda **kw: ser,
+            auto_connect=True,
+        )
+
+        saved = {
+            k: sys.modules.get(k)
+            for k in (
+                "logic.visual", "logic.shooting", "logic.platform",
+                "logic.ghub", "logic.mouse", "logic.hotkeys_watcher", "logic.frame_parser",
+            )
+        }
+        try:
+            win32_pressed: set[str] = set()
+            fake_visual_mod = ModuleType("logic.visual")
+            fake_visual_mod.visuals = SimpleNamespace(
+                clear=lambda: None,
+                draw_target_line=lambda *a, **k: None,
+                draw_predicted_position=lambda *a, **k: None,
+                draw_history_point_add_point=lambda *a, **k: None,
+                draw_bScope=lambda *a, **k: None,
+                draw_speed=lambda *a, **k: None,
+                draw_boxes=lambda *a, **k: None,
+            )
+            fake_shooting_mod = ModuleType("logic.shooting")
+            fake_shooting_mod.shooting = SimpleNamespace(submit=lambda *a, **k: None)
+            fake_platform_mod = ModuleType("logic.platform")
+            fake_platform_mod.input_backend = SimpleNamespace(
+                move_mouse=lambda *a, **k: False,
+                is_pressed=lambda key: str(key) in win32_pressed,
+            )
+            fake_capture_mod = ModuleType("logic.capture")
+            fake_capture_mod.capture = SimpleNamespace(Quit=lambda: None, restart=lambda: None)
+            saved["logic.capture"] = sys.modules.get("logic.capture")
+            sys.modules["logic.visual"] = fake_visual_mod
+            sys.modules["logic.shooting"] = fake_shooting_mod
+            sys.modules["logic.platform"] = fake_platform_mod
+            sys.modules["logic.capture"] = fake_capture_mod
+
+            # Avoid spawning HotkeysWatcher background thread during controlled synchronous test.
+            import threading as _threading
+            with patch.object(_threading.Thread, "start", lambda self: None):
+                sys.modules.pop("logic.mouse", None)
+                sys.modules.pop("logic.hotkeys_watcher", None)
+                sys.modules.pop("logic.frame_parser", None)
+                import logic.mouse as mouse_mod
+                import logic.hotkeys_watcher as hw_mod
+                import logic.frame_parser as fp_mod
+                from logic.config_watcher import cfg
+
+            orig = (
+                cfg.makcu_move, cfg.mouse_ghub, cfg.arduino_move, cfg.mouse_rzr,
+                cfg.mouse_auto_aim, cfg.aim_always_lock_track, cfg.aim_game_profile,
+                cfg.aim_tracker_required, cfg.disable_headshot, cfg.disable_tracker,
+                cfg.aim_team_filter, cfg.aim_filter_viewmodel, cfg.show_window, cfg.show_overlay,
+                cfg.detection_window_width, cfg.detection_window_height,
+                cfg.hotkey_targeting, list(getattr(cfg, "hotkey_targeting_list", [])),
+                cfg.hotkey_lock_track, list(getattr(cfg, "hotkey_lock_track_list", [])),
+                cfg.hotkey_switch_target, list(getattr(cfg, "hotkey_switch_target_list", [])),
+                cfg.hotkey_pause,
+            )
+            try:
+                cfg.makcu_move = True
+                cfg.mouse_ghub = False
+                cfg.arduino_move = False
+                cfg.mouse_rzr = False
+                cfg.mouse_auto_aim = True
+                cfg.aim_always_lock_track = True
+                cfg.aim_game_profile = "off"
+                cfg.aim_tracker_required = False
+                cfg.disable_headshot = True
+                cfg.disable_tracker = False
+                cfg.aim_team_filter = "off"
+                cfg.aim_filter_viewmodel = False
+                cfg.show_window = False
+                cfg.show_overlay = False
+                cfg.detection_window_width = 320
+                cfg.detection_window_height = 320
+                cfg.hotkey_targeting = "None"
+                cfg.hotkey_targeting_list = []
+                cfg.hotkey_lock_track = "None"
+                cfg.hotkey_lock_track_list = []
+                cfg.hotkey_switch_target = "X2MouseButton"
+                cfg.hotkey_switch_target_list = ["X2MouseButton"]
+                cfg.hotkey_pause = "F3"
+
+                m = mouse_mod.mouse
+                m.makcu = dev
+                m._detected_game = "ow2"
+                m._foreground_is_elevated = True
+                m._foreground_is_own_window = False
+                m._foreground_is_non_game = False
+
+                fp = fp_mod.frameParser
+                fp.pipeline.selector.reset()
+                hw = hw_mod.hotkeys_watcher
+                img = np.zeros((320, 320, 3), dtype=np.uint8)
+                two_enemies = _ResultFrame(
+                    [[144.0, 124.0, 176.0, 196.0], [234.0, 124.0, 266.0, 196.0]],
+                    [0.0, 0.0],
+                    [0.95, 0.90],
+                )
+
+                with patch.object(mouse_mod, "detect_foreground_game_state", return_value=("ow2", False)), \
+                     patch.object(mouse_mod, "_is_foreground_process_elevated", return_value=True):
+                    # 1) Default auto-aim active + strict lock engages on Enemy A (x=160).
+                    res1 = fp.parse(two_enemies, image=img, timestamp=10.00)
+                    self.assertIsNotNone(res1)
+                    tid_a = res1.track_id
+
+                    # 2) Press X2MouseButton via MAKCU serial (Win32 blocked by UIPI) -> switches to B.
+                    ser.ms2_down = True
+                    m._makcu_btn_cache.clear()
+                    hw.process_hotkeys(False)  # Win32 reports False repeatedly under UIPI
+                    res2 = fp.parse(two_enemies, image=img, timestamp=10.04)
+                    self.assertIsNotNone(res2)
+                    self.assertNotEqual(res2.track_id, tid_a)
+                    tid_b = res2.track_id
+
+                    # 3) Holding X2MouseButton across multiple ticks must NOT ping-pong back to A.
+                    hw.process_hotkeys(False)
+                    m._makcu_btn_cache.clear()
+                    res3 = fp.parse(two_enemies, image=img, timestamp=10.08)
+                    self.assertEqual(res3.track_id, tid_b)
+
+                    # 4) Release then Win32 fast-tap (press+release before FrameParser runs) switches back to A.
+                    ser.ms2_down = False
+                    m._makcu_btn_cache.clear()
+                    res_rel = fp.parse(two_enemies, image=img, timestamp=10.12)
+                    self.assertEqual(res_rel.track_id, tid_b)
+
+                    win32_pressed.add("X2MouseButton")
+                    hw.process_hotkeys(False)
+                    win32_pressed.discard("X2MouseButton")
+                    hw.process_hotkeys(False)
+                    res4 = fp.parse(two_enemies, image=img, timestamp=10.16)
+                    self.assertEqual(res4.track_id, tid_a)
+
+                    # 5) F3 Pause toggle works on rising edge and resets selector when paused.
+                    self.assertEqual(hw.app_pause, 0)
+                    win32_pressed.add("F3")
+                    hw.process_hotkeys(False)
+                    self.assertEqual(hw.app_pause, -1)
+                    self.assertIsNone(fp.pipeline.selector.last_track_id)
+                    win32_pressed.discard("F3")
+                    hw.process_hotkeys(False)
+                    self.assertEqual(hw.app_pause, -1)  # stays paused after key-up
+                    win32_pressed.add("F3")
+                    hw.process_hotkeys(False)
+                    self.assertEqual(hw.app_pause, 0)
+                    win32_pressed.discard("F3")
+                    hw.process_hotkeys(False)
+            finally:
+                (
+                    cfg.makcu_move, cfg.mouse_ghub, cfg.arduino_move, cfg.mouse_rzr,
+                    cfg.mouse_auto_aim, cfg.aim_always_lock_track, cfg.aim_game_profile,
+                    cfg.aim_tracker_required, cfg.disable_headshot, cfg.disable_tracker,
+                    cfg.aim_team_filter, cfg.aim_filter_viewmodel, cfg.show_window, cfg.show_overlay,
+                    cfg.detection_window_width, cfg.detection_window_height,
+                    cfg.hotkey_targeting, cfg.hotkey_targeting_list,
+                    cfg.hotkey_lock_track, cfg.hotkey_lock_track_list,
+                    cfg.hotkey_switch_target, cfg.hotkey_switch_target_list,
+                    cfg.hotkey_pause,
+                ) = orig
+
+            # 6) Recording hotkey_switch_target never turns off mouse_auto_aim (CLI and helper_api).
+            root = pathlib.Path(__file__).resolve().parent.parent
+            with tempfile.TemporaryDirectory() as td:
+                tmp_cfg = pathlib.Path(td) / "config.ini"
+                shutil.copy(root / "config.ini", tmp_cfg)
+                save_hotkey_to_config("hotkey_switch_target", "Tab", config_path=tmp_cfg, disable_auto_aim=False)
+                reloaded = Config(path=tmp_cfg, window_names_path=root / "window_names.txt")
+                self.assertTrue(reloaded.mouse_auto_aim)
+                self.assertEqual(reloaded.hotkey_switch_target, "Tab")
+
+                with patch.object(helper_api, "CONFIG_PATH", tmp_cfg), \
+                     patch("logic.hotkey_recorder.record_hotkey_once", return_value="X2MouseButton"):
+                    res_api = helper_api.api_record_hotkey(
+                        helper_api.HotkeyRecordRequest(field="hotkey_switch_target", disable_auto_aim=True)
+                    )
+                    self.assertTrue(res_api["ok"])
+                    self.assertTrue(res_api["config"]["mouse_auto_aim"])
+                    self.assertEqual(res_api["config"]["hotkey_switch_target"], ["X2MouseButton"])
+        finally:
+            dev.close()
+            for mod_name in ("logic.frame_parser", "logic.hotkeys_watcher", "logic.mouse"):
+                sys.modules.pop(mod_name, None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
 
 if __name__ == "__main__":
     unittest.main()

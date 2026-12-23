@@ -194,6 +194,11 @@ class Config:
             for t in str(getattr(self, "hotkey_lock_track", "None")).split(",")
             if t.strip() and t.strip().lower() != "none"
         ]
+        self.hotkey_switch_target_list = [
+            t.strip()
+            for t in str(getattr(self, "hotkey_switch_target", "None")).split(",")
+            if t.strip() and t.strip().lower() != "none"
+        ]
         self.hotkey_lock_strength_list = [
             t.strip()
             for t in str(getattr(self, "hotkey_lock_strength", "F5")).split(",")

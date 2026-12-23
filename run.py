@@ -99,11 +99,13 @@ def init():
     mouse.update_settings()
     is_admin = bool(getattr(mouse, "_is_admin", True))
     logger.info(
-        "[Runtime] admin=%s | lock_track=%s | targeting=%s | auto_aim=%s",
+        "[Runtime] admin=%s | lock_track=%s | switch_target=%s | targeting=%s | auto_aim=%s | pause=%s",
         is_admin,
         Buttons.describe(str(getattr(cfg, "hotkey_lock_track", "None"))),
+        Buttons.describe(str(getattr(cfg, "hotkey_switch_target", "None"))),
         Buttons.describe(str(getattr(cfg, "hotkey_targeting", "None"))),
         bool(getattr(cfg, "mouse_auto_aim", False)),
+        Buttons.describe(str(getattr(cfg, "hotkey_pause", "F3"))),
     )
     if not is_admin and os.name == "nt":
         logger.warning(
@@ -131,6 +133,8 @@ def init():
                 visuals.clear()
                 shooting.submit(False, False)
                 mouse.notify_no_target(frame_time, grace_ms=0.0)
+                if hasattr(mouse, "consume_switch_target_trigger"):
+                    mouse.consume_switch_target_trigger()
                 if cfg.show_window or cfg.show_overlay:
                     visuals.submit_frame(image)
                 continue

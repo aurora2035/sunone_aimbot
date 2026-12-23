@@ -405,6 +405,13 @@ def _set_hotkey_lock_track(parser: configparser.ConfigParser, value: Any) -> Non
         _set_value(parser, "Hotkeys", "hotkey_lock_track", str(value) or "None")
 
 
+def _set_hotkey_switch_target(parser: configparser.ConfigParser, value: Any) -> None:
+    if isinstance(value, list):
+        _set_value(parser, "Hotkeys", "hotkey_switch_target", ",".join(str(item) for item in value) or "None")
+    else:
+        _set_value(parser, "Hotkeys", "hotkey_switch_target", str(value) or "None")
+
+
 def _set_hotkey_lock_strength(parser: configparser.ConfigParser, value: Any) -> None:
     if isinstance(value, list):
         _set_value(parser, "Hotkeys", "hotkey_lock_strength", ",".join(str(item) for item in value) or "None")
@@ -437,6 +444,12 @@ def _snapshot_config() -> dict[str, Any]:
         for item in raw_lock_track.split(",")
         if item.strip() and item.strip().lower() != "none"
     ]
+    raw_switch_target = parser.get("Hotkeys", "hotkey_switch_target", fallback="None")
+    config["hotkey_switch_target"] = [
+        item.strip()
+        for item in raw_switch_target.split(",")
+        if item.strip() and item.strip().lower() != "none"
+    ]
     raw_lock_strength = parser.get("Hotkeys", "hotkey_lock_strength", fallback="F5")
     config["hotkey_lock_strength"] = [
         item.strip()
@@ -462,6 +475,9 @@ def _save_config(values: dict[str, Any]) -> None:
         if "hotkey_lock_track" in values:
             _set_hotkey_lock_track(parser, values["hotkey_lock_track"])
 
+        if "hotkey_switch_target" in values:
+            _set_hotkey_switch_target(parser, values["hotkey_switch_target"])
+
         if "hotkey_lock_strength" in values:
             _set_hotkey_lock_strength(parser, values["hotkey_lock_strength"])
 
@@ -477,6 +493,8 @@ def _save_config_field(key: str, value: Any) -> None:
             _set_hotkey_targeting(parser, value)
         elif key == "hotkey_lock_track":
             _set_hotkey_lock_track(parser, value)
+        elif key == "hotkey_switch_target":
+            _set_hotkey_switch_target(parser, value)
         elif key == "hotkey_lock_strength":
             _set_hotkey_lock_strength(parser, value)
         elif key in FIELD_MAP:

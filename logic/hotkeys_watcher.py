@@ -27,6 +27,7 @@ class HotkeysWatcher(threading.Thread):
         self.app_pause = 0
         self.clss = self.active_classes()
         self._next_config_poll_at = 0.0
+        self._pause_prev_state = False
         self._lock_strength_up_prev = False
         self._lock_strength_down_prev = False
         self._persist_lock_strength = True
@@ -101,7 +102,35 @@ class HotkeysWatcher(threading.Thread):
         threading.Thread(target=_play, name="LockBeep", daemon=True).start()
 
     def process_hotkeys(self, cfg_reload_prev_state):
-        self.app_pause = -1 if input_backend.is_pressed(cfg.hotkey_pause) else 0
+        pause_keys = [
+            t.strip()
+            for t in str(getattr(cfg, "hotkey_pause", "F3")).split(",")
+            if t.strip() and t.strip().lower() != "none"
+        ]
+        pause_pressed = self._any_pressed(pause_keys)
+        pause_prev = bool(getattr(self, "_pause_prev_state", False))
+        if pause_pressed and not pause_prev:
+            self.app_pause = 0 if self.app_pause != 0 else -1
+            paused_now = self.app_pause != 0
+            logger.info("[Hotkeys] Aimbot %s (%s)", "PAUSED" if paused_now else "RESUMED", getattr(cfg, "hotkey_pause", "F3"))
+            try:
+                from logic.frame_parser import frameParser
+
+                if hasattr(frameParser, "pipeline") and hasattr(frameParser.pipeline, "selector"):
+                    frameParser.pipeline.selector.reset()
+            except Exception:
+                pass
+            if hasattr(mouse, "consume_switch_target_trigger"):
+                mouse.consume_switch_target_trigger()
+        self._pause_prev_state = pause_pressed
+
+        switch_keys = getattr(cfg, "hotkey_switch_target_list", None)
+        if switch_keys is None:
+            raw_sw = str(getattr(cfg, "hotkey_switch_target", "None"))
+            switch_keys = [t.strip() for t in raw_sw.split(",") if t.strip() and t.strip().lower() != "none"]
+        if hasattr(mouse, "notify_switch_key_win32_state"):
+            mouse.notify_switch_key_win32_state(self._any_pressed(switch_keys))
+
         app_reload_cfg = input_backend.is_pressed(cfg.hotkey_reload_config)
 
         up_keys = getattr(cfg, "hotkey_lock_strength_list", None)

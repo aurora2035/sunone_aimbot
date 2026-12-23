@@ -89,6 +89,7 @@ class AimPipeline:
         detected_game: Optional[str] = None,
         strict_lock: bool = False,
         cam_shift_px: tuple[float, float] = (0.0, 0.0),
+        switch_target: bool = False,
     ) -> FrameResult:
         boxes = np.asarray(boxes_xyxy, dtype=np.float32).reshape(-1, 4)
         cls = np.asarray(classes, dtype=np.int64).reshape(-1)
@@ -166,7 +167,12 @@ class AimPipeline:
 
         self.selector.update_config(selector_config_from_cfg(cfg, center_x, center_y, capture_w, capture_h))
         target = self.selector.select(
-            candidates, now=timestamp, aim_active=aim_active, strict_lock=strict_lock, cam_shift_px=cam_shift_px
+            candidates,
+            now=timestamp,
+            aim_active=aim_active,
+            strict_lock=strict_lock,
+            cam_shift_px=cam_shift_px,
+            switch_target=switch_target,
         )
         if target is None:
             self._last_fallback_pos = None

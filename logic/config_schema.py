@@ -89,6 +89,7 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
 
     ("Hotkeys", "hotkey_targeting", "str", "None"),
     ("Hotkeys", "hotkey_lock_track", "str", "None"),
+    ("Hotkeys", "hotkey_switch_target", "str", "None"),
     ("Hotkeys", "hotkey_lock_strength", "str", "F5"),
     ("Hotkeys", "hotkey_lock_strength_down", "str", "None"),
     ("Hotkeys", "hotkey_exit", "str", "F2"),

@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections import deque
 import os
 import sys
+import threading
 import time
 
 from logic.config_watcher import cfg
@@ -97,6 +98,10 @@ class MouseThread:
         self._is_admin = _is_process_elevated()
         self._foreground_is_elevated = False
         self._makcu_btn_cache: dict[str, tuple[float, bool, bool]] = {}
+        self._switch_lock = threading.Lock()
+        self._switch_pending = False
+        self._switch_prev_down = False
+        self._switch_win32_was_down = False
         self._monitor_size = (0, 0)
         self._capture_size = (0, 0)
         self._detected_game = detect_foreground_game()
@@ -680,6 +685,53 @@ class MouseThread:
             if self._is_key_pressed(key_name):
                 return True
         return False
+
+    def get_switch_target_key_state(self):
+        for key_name in getattr(cfg, "hotkey_switch_target_list", ()):
+            if self._is_key_pressed(key_name):
+                return True
+        return False
+
+    def notify_switch_key_win32_state(self, is_down: bool) -> None:
+        down = bool(is_down)
+        with self._switch_lock:
+            if not getattr(cfg, "hotkey_switch_target_list", ()):
+                self._switch_pending = False
+                self._switch_prev_down = False
+                self._switch_win32_was_down = False
+                return
+            if down:
+                if not self._switch_win32_was_down:
+                    if not self._switch_prev_down:
+                        self._switch_pending = True
+                        self._switch_prev_down = True
+                    self._switch_win32_was_down = True
+            else:
+                if self._switch_win32_was_down:
+                    self._switch_win32_was_down = False
+                    self._switch_prev_down = False
+
+    def consume_switch_target_trigger(self) -> bool:
+        keys = getattr(cfg, "hotkey_switch_target_list", ())
+        if not keys:
+            with self._switch_lock:
+                self._switch_pending = False
+                self._switch_prev_down = False
+                self._switch_win32_was_down = False
+            return False
+        cur_down = bool(self.get_switch_target_key_state())
+        with self._switch_lock:
+            triggered = False
+            if self._switch_pending:
+                self._switch_pending = False
+                triggered = True
+                if cur_down:
+                    self._switch_prev_down = True
+            else:
+                if cur_down and not self._switch_prev_down:
+                    triggered = True
+                self._switch_prev_down = bool(cur_down or self._switch_win32_was_down)
+            return triggered
 
     def check_target_in_scope(self, target_x, target_y, target_w, target_h, reduction_factor):
         reduction_factor = max(0.0, float(reduction_factor))

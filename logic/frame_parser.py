@@ -89,6 +89,13 @@ class FrameParser:
         mouse.poll_game_profile()
         aim_active = mouse.is_aim_active()
         strict_lock = mouse.is_lock_track_active()
+        switch_target = (
+            bool(mouse.consume_switch_target_trigger())
+            if (aim_active and hasattr(mouse, "consume_switch_target_trigger"))
+            else False
+        )
+        if (not aim_active) and hasattr(mouse, "consume_switch_target_trigger"):
+            mouse.consume_switch_target_trigger()
         cam_shift_px = mouse.consume_tracker_camera_shift_px(now)
         diag_enabled = bool(session_diag.enabled)
         raw_boxes_diag = np.array(boxes_xyxy, copy=True) if diag_enabled else boxes_xyxy
@@ -109,6 +116,7 @@ class FrameParser:
             detected_game=mouse.detected_game,
             strict_lock=strict_lock,
             cam_shift_px=cam_shift_px,
+            switch_target=switch_target,
         )
 
         active = set(hotkeys_watcher.clss or [])
@@ -164,6 +172,7 @@ class FrameParser:
                 aim_active=aim_active,
                 strict_lock=strict_lock,
                 shooting_state=mouse.get_shooting_key_state(),
+                switch_target=switch_target,
                 cam_shift_px=cam_shift_px,
                 aim_output=mouse.last_aim_output,
                 dispatch_info=mouse.last_dispatch_info,

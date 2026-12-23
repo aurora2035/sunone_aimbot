@@ -21,11 +21,12 @@ from logic.config_watcher import Config
 
 VALID_SLOTS: dict[str, tuple[str, str, str]] = {
     "1": ("hotkey_lock_track", "按住单目标锁敌触发键 [推荐绑定鼠标侧键]", "Hotkeys"),
-    "2": ("hotkey_targeting", "按住常规自瞄触发键", "Hotkeys"),
-    "3": ("hotkey_lock_strength", "锁敌强度切换/升高键 (默认 F5)", "Hotkeys"),
-    "4": ("hotkey_lock_strength_down", "锁敌强度降低键 (可选)", "Hotkeys"),
-    "5": ("hotkey_pause", "暂停/恢复开关键 (默认 F3)", "Hotkeys"),
-    "6": ("hotkey_exit", "退出程序热键 (默认 F2)", "Hotkeys"),
+    "2": ("hotkey_switch_target", "切换锁定下一个敌人键 (默认锁定下推荐绑鼠标前进侧键)", "Hotkeys"),
+    "3": ("hotkey_targeting", "按住常规自瞄触发键", "Hotkeys"),
+    "4": ("hotkey_lock_strength", "锁敌强度切换/升高键 (默认 F5)", "Hotkeys"),
+    "5": ("hotkey_lock_strength_down", "锁敌强度降低键 (可选)", "Hotkeys"),
+    "6": ("hotkey_pause", "暂停/恢复开关键 (按一次切换, 默认 F3)", "Hotkeys"),
+    "7": ("hotkey_exit", "退出程序热键 (默认 F2)", "Hotkeys"),
 }
 
 _SLOT_BY_FIELD: dict[str, str] = {field: slot for slot, (field, _desc, _sec) in VALID_SLOTS.items()}
@@ -188,9 +189,10 @@ def _print_banner(cfg_path: Path) -> None:
     print("  Sunone Aimbot - 鼠标侧键 / 键盘热键交互录制工具")
     print("============================================================================")
     print(f"  配置文件: {cfg_path.resolve()}")
-    print(f"  mouse_auto_aim     = {cfg_obj.mouse_auto_aim} (False = 仅按住热键触发)")
-    print(f"  hotkey_lock_track  = {Buttons.describe(str(getattr(cfg_obj, 'hotkey_lock_track', 'None')))}")
-    print(f"  hotkey_targeting   = {Buttons.describe(str(getattr(cfg_obj, 'hotkey_targeting', 'None')))}")
+    print(f"  mouse_auto_aim       = {cfg_obj.mouse_auto_aim} (True = 默认开启锁敌 / False = 按住热键触发)")
+    print(f"  hotkey_switch_target = {Buttons.describe(str(getattr(cfg_obj, 'hotkey_switch_target', 'None')))}")
+    print(f"  hotkey_lock_track    = {Buttons.describe(str(getattr(cfg_obj, 'hotkey_lock_track', 'None')))}")
+    print(f"  hotkey_targeting     = {Buttons.describe(str(getattr(cfg_obj, 'hotkey_targeting', 'None')))}")
     print(f"  hotkey_lock_strength = {Buttons.describe(str(getattr(cfg_obj, 'hotkey_lock_strength', 'F5')))}")
     print("----------------------------------------------------------------------------")
     print("  可录制的绑定槽位:")

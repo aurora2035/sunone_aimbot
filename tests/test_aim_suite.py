@@ -1692,11 +1692,14 @@ class TestAuditRegressionFixes(unittest.TestCase):
 
         root = pathlib.Path(__file__).resolve().parent.parent
         c_real = Config(path=root / "config.ini", window_names_path=root / "window_names.txt")
-        self.assertFalse(c_real.mouse_auto_aim)
+        self.assertTrue(c_real.mouse_auto_aim)
         self.assertTrue(getattr(c_real, "aim_always_lock_track", True))
         self.assertNotIn(str(c_real.hotkey_lock_track or ""), ("", "None"))
         self.assertGreaterEqual(len(c_real.hotkey_lock_track_list), 1)
         self.assertIn(c_real.hotkey_lock_track, c_real.hotkey_lock_track_list)
+        self.assertNotIn(str(getattr(c_real, "hotkey_switch_target", "") or ""), ("", "None"))
+        self.assertGreaterEqual(len(getattr(c_real, "hotkey_switch_target_list", [])), 1)
+        self.assertIn(c_real.hotkey_switch_target, c_real.hotkey_switch_target_list)
         self.assertEqual(c_real.hotkey_targeting, "None")
         self.assertEqual(c_real.hotkey_targeting_list, [])
         self.assertAlmostEqual(c_real.aim_ow2_sensitivity, 15.0)
@@ -1862,12 +1865,15 @@ class TestAuditRegressionFixes(unittest.TestCase):
             shutil.copy(root / "config.ini", tmp_cfg)
             with patch.object(helper_api, "CONFIG_PATH", tmp_cfg):
                 snap1 = helper_api._snapshot_config()
-                self.assertFalse(snap1["mouse_auto_aim"])
+                self.assertTrue(snap1["mouse_auto_aim"])
                 self.assertEqual(snap1["hotkey_lock_track"], c_real.hotkey_lock_track_list)
+                self.assertEqual(snap1["hotkey_switch_target"], c_real.hotkey_switch_target_list)
                 self.assertEqual(snap1["hotkey_targeting"], [])
                 helper_api._save_config_field("hotkey_lock_track", ["LeftAlt", "CapsLock"])
+                helper_api._save_config_field("hotkey_switch_target", ["X2MouseButton", "Tab"])
                 snap2 = helper_api._snapshot_config()
                 self.assertEqual(snap2["hotkey_lock_track"], ["LeftAlt", "CapsLock"])
+                self.assertEqual(snap2["hotkey_switch_target"], ["X2MouseButton", "Tab"])
 
     def test_session_diag_records_lock_track_events_and_screenshots_cleanly(self):
         import json

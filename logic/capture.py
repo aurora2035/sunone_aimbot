@@ -495,9 +495,10 @@ Auto-Lock: {auto_mode} | Single-Target Lock: {bool(getattr(cfg, "aim_always_lock
 Hotkeys:
 [{cfg.hotkey_targeting}] - Hold to aim (optional when Auto-Lock is ON)
 [{getattr(cfg, "hotkey_lock_track", "None")}] - Hold to auto-track & lock single enemy (optional)
+[{getattr(cfg, "hotkey_switch_target", "None")}] - Press to switch locked enemy (in multi-enemy fight)
 [{getattr(cfg, "hotkey_lock_strength", "F5")}] - Cycle lock adhesion strength (Light -> MAX GLUE)
 [{cfg.hotkey_exit}] - EXIT
-[{cfg.hotkey_pause}] - PAUSE AIM
+[{cfg.hotkey_pause}] - Toggle PAUSE / RESUME aim
 [{cfg.hotkey_reload_config}] - Reload config
 """)
 
