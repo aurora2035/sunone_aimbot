@@ -70,7 +70,7 @@ def build_parameters(
     raw_max_counts = _num({"v": getattr(cfg, "aim_max_counts_per_frame", 0.0)}, "v", 0.0)
     eff_max_counts = raw_max_counts
     if raw_max_counts >= 25.0 and lock_strength > 0.75:
-        eff_max_counts = raw_max_counts * (1.0 + 3.0 * ((lock_strength - 0.75) / 0.25))
+        eff_max_counts = raw_max_counts * (1.0 + 0.80 * ((lock_strength - 0.75) / 0.25))
 
     params = AimParameters(
         mode=mode,

@@ -49,6 +49,19 @@ BUTTON_COMMANDS: dict[str, str] = {
     "ms2": "km.ms2",
 }
 
+MAKCU_MOUSE_BUTTON_MAP: dict[str, str] = {
+    "LeftMouseButton": "left",
+    "RightMouseButton": "right",
+    "MiddleMouseButton": "middle",
+    "X1MouseButton": "ms1",
+    "X2MouseButton": "ms2",
+    "left": "left",
+    "right": "right",
+    "middle": "middle",
+    "ms1": "ms1",
+    "ms2": "ms2",
+}
+
 
 @dataclass
 class MakcuConfig:
@@ -332,7 +345,8 @@ class MakcuMouse:
             logger.debug("[MAKCU] Failed opening %s at %d: %s", port_name, target_baud, exc)
             return None, target_baud, "", False, eols[0]
 
-        ok, ver, matched_eol = self._probe_with_eols(ser, eols)
+        wait_initial = 0.06 if target_baud <= MAKCU_FALLBACK_BAUD else 0.04
+        ok, ver, matched_eol = self._probe_with_eols(ser, eols, wait_s=wait_initial)
         if ok:
             return ser, target_baud, ver, True, matched_eol
 
@@ -341,7 +355,8 @@ class MakcuMouse:
 
         alt_baud = MAKCU_FALLBACK_BAUD if target_baud != MAKCU_FALLBACK_BAUD else MAKCU_DEFAULT_BAUD
         self._set_baud(ser, alt_baud)
-        ok_alt, ver_alt, matched_eol = self._probe_with_eols(ser, eols)
+        wait_alt = 0.06 if alt_baud <= MAKCU_FALLBACK_BAUD else 0.04
+        ok_alt, ver_alt, matched_eol = self._probe_with_eols(ser, eols, wait_s=wait_alt)
         if not ok_alt:
             # Neither rate replied to km.version(); revert to requested baudrate and keep available as unverified.
             self._set_baud(ser, target_baud)
@@ -584,6 +599,92 @@ class MakcuMouse:
                 self.close()
                 return False
 
+    def _query_command(self, cmd: str, wait_s: float = 0.025) -> Optional[str]:
+        """Send a read-only ``km.*()`` query and return the stripped response line."""
+        with self._lock:
+            if not self.ensure_connected():
+                return None
+            ser = self._serial
+            if ser is None:
+                return None
+            self._clear_rx(ser)
+            self._cmds_since_drain = 0
+            payload = cmd.encode("ascii") + self._effective_eol()
+            try:
+                written = ser.write(payload)
+                if written is not None and int(written) < len(payload):
+                    raise OSError(f"Serial short write ({written}/{len(payload)} bytes)")
+                if hasattr(ser, "flush"):
+                    ser.flush()
+            except Exception as exc:
+                logger.error("[MAKCU] Serial query failed (%s): %s", self._connected_port, exc)
+                self.close()
+                return None
+
+            deadline = time.monotonic() + max(0.008, float(wait_s))
+            chunks: list[bytes] = []
+            while time.monotonic() < deadline:
+                waiting = int(getattr(ser, "in_waiting", 0) or 0)
+                if waiting > 0:
+                    data = ser.read(waiting)
+                    if data:
+                        chunks.append(bytes(data))
+                        if b">>>" in b"".join(chunks):
+                            break
+                else:
+                    try:
+                        if hasattr(ser, "read_all") and not hasattr(ser, "in_waiting"):
+                            data = ser.read_all()
+                            if data:
+                                chunks.append(bytes(data))
+                                if b">>>" in b"".join(chunks):
+                                    break
+                    except Exception:
+                        pass
+                    time.sleep(0.001)
+
+            if not chunks:
+                return None
+            text = b"".join(chunks).decode("utf-8", errors="ignore")
+            cmd_head = cmd.split("(", 1)[0].strip().lower()
+            values: list[str] = []
+            for raw_line in text.replace("\r", "\n").split("\n"):
+                line = raw_line.replace(">>>", "").strip()
+                if not line:
+                    continue
+                lower = line.lower()
+                if lower == cmd.strip().lower() or lower.startswith(cmd_head + "("):
+                    continue
+                values.append(line)
+            if not values:
+                return None
+            return values[-1]
+
+    def query_button(self, button_name: str, wait_s: float = 0.025) -> Optional[bool]:
+        """Query physical mouse button state directly from MAKCU over serial.
+
+        Accepts Windows key names (``X1MouseButton``, ``X2MouseButton``, etc.)
+        or MAKCU button names (``ms1``, ``ms2``, ``left``, ``right``, ``middle``).
+        Returns ``True``/``False`` when the firmware replies, or ``None`` if the
+        key is not a MAKCU mouse button or the query did not receive a state value.
+        """
+        raw = str(button_name or "").strip()
+        btn = MAKCU_MOUSE_BUTTON_MAP.get(raw) or MAKCU_MOUSE_BUTTON_MAP.get(raw.lower())
+        if not btn:
+            return None
+        cmd_prefix = BUTTON_COMMANDS.get(btn)
+        if not cmd_prefix:
+            return None
+        ans = self._query_command(f"{cmd_prefix}()", wait_s=wait_s)
+        if ans is None:
+            return None
+        norm = ans.strip().lower()
+        if norm in {"1", "true", "pressed", "down"}:
+            return True
+        if norm in {"0", "false", "released", "up"}:
+            return False
+        return None
+
     def move(self, x: int, y: int) -> bool:
         """Send relative mouse displacement via ``km.move(dx,dy)``."""
         dx = int(x)
@@ -682,10 +783,37 @@ def release_active_makcu() -> None:
         inst.close()
 
 
+def resolve_cli_makcu_config(
+    cfg_obj: Any = None,
+    port: Optional[str] = None,
+    baudrate: Optional[int] = None,
+    no_auto_baud: bool = False,
+    line_ending: Optional[str] = None,
+) -> MakcuConfig:
+    """Resolve CLI MakcuConfig using config.ini values unless explicitly overridden."""
+    if cfg_obj is None:
+        try:
+            from logic.config_watcher import cfg as runtime_cfg
+            cfg_obj = runtime_cfg
+        except Exception:
+            cfg_obj = None
+    base = makcu_config_from_cfg(cfg_obj) if cfg_obj is not None else MakcuConfig()
+    if port is not None and str(port).strip():
+        base.port = str(port).strip()
+    if baudrate is not None and int(baudrate) > 0:
+        base.baudrate = int(baudrate)
+    if no_auto_baud:
+        base.auto_baud = False
+    if line_ending is not None and str(line_ending).strip():
+        base.line_ending = str(line_ending).strip().lower()
+    return base
+
+
 def _cli_main() -> int:  # pragma: no cover - interactive hardware diagnostic CLI
     parser = argparse.ArgumentParser(description="MAKCU serial probe and G502 passthrough diagnostic tool.")
-    parser.add_argument("--port", default="auto", help="COM port (e.g. COM3) or 'auto'")
-    parser.add_argument("--baudrate", type=int, default=MAKCU_DEFAULT_BAUD, help="Target baudrate (4000000 or 115200)")
+    parser.add_argument("--port", default=None, help="COM port (e.g. COM5) or 'auto' (defaults to config.ini)")
+    parser.add_argument("--baudrate", type=int, default=None, help="Target baudrate: 4000000 or 115200 (defaults to config.ini)")
+    parser.add_argument("--line-ending", default=None, help="Line ending: auto/crlf/cr/lf (defaults to config.ini)")
     parser.add_argument("--no-auto-baud", action="store_true", help="Disable automatic 115200 <-> 4000000 handshake")
     parser.add_argument("--test-move", action="store_true", help="Send a tiny 10px square relative test movement")
     args = parser.parse_args()
@@ -701,10 +829,11 @@ def _cli_main() -> int:  # pragma: no cover - interactive hardware diagnostic CL
                 f"hwid={getattr(info, 'hwid', '')!r}"
             )
 
-    cfg_cli = MakcuConfig(
+    cfg_cli = resolve_cli_makcu_config(
         port=args.port,
         baudrate=args.baudrate,
-        auto_baud=not args.no_auto_baud,
+        no_auto_baud=args.no_auto_baud,
+        line_ending=args.line_ending,
     )
     dev = MakcuMouse(config=cfg_cli, auto_connect=True)
     if not dev.is_connected:

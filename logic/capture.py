@@ -488,11 +488,13 @@ class Capture(threading.Thread):
         except Exception as e:
             logger.info(f'Error with read version file: {str(e)}')
 
+        auto_mode = "ON (No hold hotkey)" if getattr(cfg, "mouse_auto_aim", False) else "OFF (Hotkey hold)"
         logger.info(f"""
 Sunone Aimbot is started! (Version {version})
+Auto-Lock: {auto_mode} | Single-Target Lock: {bool(getattr(cfg, "aim_always_lock_track", True))}
 Hotkeys:
-[{cfg.hotkey_targeting}] - Aiming at the target
-[{getattr(cfg, "hotkey_lock_track", "CapsLock")}] - Hold to auto-track & lock single enemy
+[{cfg.hotkey_targeting}] - Hold to aim (optional when Auto-Lock is ON)
+[{getattr(cfg, "hotkey_lock_track", "None")}] - Hold to auto-track & lock single enemy (optional)
 [{getattr(cfg, "hotkey_lock_strength", "F5")}] - Cycle lock adhesion strength (Light -> MAX GLUE)
 [{cfg.hotkey_exit}] - EXIT
 [{cfg.hotkey_pause}] - PAUSE AIM

@@ -36,6 +36,7 @@ class GhubMouse:
         self._v2_handle = None
         self._v2_device_path = ""
         self._v2_buttons = 0
+        self._v2_zero_move_paths: list[str] = []
         self.last_dispatch_info = {}
 
         real_win = self._has_real_win32_apis()
@@ -150,17 +151,20 @@ class GhubMouse:
             (0, sy),
             (0, -sy),
         )
+        saw_nonzero = False
         for step_x, step_y in steps:
             ok, dx, dy = self._measure_step(move_fn, step_x, step_y)
             if not ok:
                 return False
+            if dx != 0 or dy != 0:
+                saw_nonzero = True
             if step_x != 0:
-                if (dx * step_x) <= 0 or abs(dx) < 3 or abs(dy) > 2:
+                if (dx * step_x) <= 0 or abs(dx) < 3 or abs(dy) > 3:
                     return False
             if step_y != 0:
-                if (dy * step_y) <= 0 or abs(dy) < 3 or abs(dx) > 2:
+                if (dy * step_y) <= 0 or abs(dy) < 3 or abs(dx) > 3:
                     return False
-        return True
+        return saw_nonzero
 
     def _try_init_v2(self, verify_move: bool = True) -> bool:
         """Detect LGHUB >= 2022/2026 8-byte 16-bit virtual HID IOCTL device."""
@@ -204,7 +208,24 @@ class GhubMouse:
                     pass
                 continue
 
-            verified = self._verify_4way(lambda dx, dy, hh=h: self._send_v2_report(hh, 0, dx, dy, 0))
+            v2_statuses: list[int] = []
+
+            def _v2_probe(dx: int, dy: int, hh=h) -> bool:
+                st = self._send_v2_report(hh, 0, dx, dy, 0)
+                v2_statuses.append(st)
+                return st == 0
+
+            pt_probe = _POINT()
+            probe_dx = -10 if (windll.user32.GetCursorPos(byref(pt_probe)) and pt_probe.x > 120) else 10
+            _, dx_probe, dy_probe = self._measure_step(_v2_probe, probe_dx, 0)
+            if dx_probe != 0 or dy_probe != 0:
+                self._measure_step(_v2_probe, -probe_dx, 0)
+                verified = self._verify_4way(_v2_probe)
+            else:
+                verified = False
+                if v2_statuses and v2_statuses[0] == 0:
+                    self._v2_zero_move_paths.append(dev_path)
+
             if verified:
                 self._v2_handle = h
                 self._v2_device_path = dev_path
@@ -218,6 +239,14 @@ class GhubMouse:
                 k32.CloseHandle(h)
             except Exception:
                 pass
+        if self._v2_zero_move_paths:
+            self.ioctl_dropped = True
+            logger.warning(
+                "[GHub] LGHUB V2 virtual HID handle %s opened and returned STATUS_SUCCESS, "
+                "but moved cursor 0px (start Logitech G HUB / lghub_agent.exe if you want driver HID, "
+                "otherwise SendInput fallback will handle movement).",
+                self._v2_zero_move_paths[0],
+            )
         return False
 
     def _verify_virtual_mouse(self) -> bool:

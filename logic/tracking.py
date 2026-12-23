@@ -170,9 +170,10 @@ class SimpleTracker:
                                 continue
 
                     if shift_mag >= 4.0 and 0.40 <= ratio <= 2.5:
-                        max_along = max(d_ti * self.center_gate, shift_mag * 6.5 + 24.0)
-                        max_perp = max(self.min_gate_px, d_ti * 0.90)
-                        if 0.0 < along <= max_along and perp <= max_perp:
+                        max_along = max(d_ti * self.center_gate, min(260.0, shift_mag * 2.1 + 28.0))
+                        max_err = max(self.min_gate_px * 1.4, d_ti * 1.0, shift_mag * 0.90)
+                        max_perp = max(self.min_gate_px, d_ti * 0.85)
+                        if 0.0 < along <= max_along and abs(along - shift_mag) <= max_err and perp <= max_perp:
                             # Prefer actual shift proximity while keeping score below direct overlaps.
                             norm_err = (abs(along - shift_mag) + 1.5 * perp) / max(max_along, 1.0)
                             score = max(0.02, (1.0 - min(norm_err, 0.95)) * (self.iou_threshold * 0.75))

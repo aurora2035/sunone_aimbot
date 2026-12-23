@@ -51,6 +51,7 @@ def selector_config_from_cfg(cfg: Any, center_x: float, center_y: float, capture
         switch_max_radius=float(getattr(cfg, "aim_switch_max_radius", 0.35)),
         lost_grace_ms=float(getattr(cfg, "aim_lost_grace_ms", 80.0)),
         lock_strength=float(getattr(cfg, "aim_lock_strength", 0.50)),
+        hold_release_ms=float(getattr(cfg, "aim_hold_release_ms", 460.0)),
     )
 
 
@@ -113,6 +114,7 @@ class AimPipeline:
                 ignore_ally_occluded=ignore_occluded,
                 memory=self.ally_memory if team_mode != "off" else None,
                 now=timestamp,
+                confidences=conf,
             )
             if suppressed_map:
                 sup_indices = sorted(suppressed_map)

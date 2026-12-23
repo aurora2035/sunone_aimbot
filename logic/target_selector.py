@@ -69,6 +69,7 @@ class SelectorConfig:
     switch_max_radius: float = 0.35
     lost_grace_ms: float = 80.0
     lock_strength: float = 0.50
+    hold_release_ms: float = 460.0
 
 
 @dataclass
@@ -240,6 +241,19 @@ class TargetSelector:
         self._had_active_lock = False
         self._post_kill_hold = False
 
+    @staticmethod
+    def _hold_lock_expired(
+        lock: "_HoldLockState",
+        ts: float,
+        hold_release_s: float,
+        isolated_timeout_s: float = 0.18,
+    ) -> bool:
+        if hold_release_s <= 0.0:
+            return False
+        limit = hold_release_s if (lock.forbidden_track_ids or lock.forbidden_boxes) else min(hold_release_s, isolated_timeout_s)
+        dt_gap = ts - lock.last_seen_at
+        return dt_gap > limit or dt_gap < -1.0
+
     def _start_hold_lock(
         self,
         chosen: Candidate,
@@ -306,13 +320,24 @@ class TargetSelector:
         alias_map: dict[int, set[int]],
         ts: float,
     ) -> None:
-        lock.alias_ids |= chosen_als
+        prev_was_body = bool(lock.anchor_is_body)
+        prev_body_tid = lock.track_id
+        is_body = id(chosen) in body_box_map
+
+        # Replace stale historical aliases instead of accumulating IDs across
+        # transient head/body swaps; keep prior body TID only while bridging a
+        # brief body-only dropout via its attached head.
+        next_aliases = set(chosen_als)
+        if chosen.track_id is not None:
+            next_aliases.add(chosen.track_id)
+        if not is_body and prev_was_body and prev_body_tid is not None:
+            next_aliases.add(prev_body_tid)
+        lock.alias_ids = next_aliases
         if chosen.track_id is not None:
             lock.track_id = chosen.track_id
         for tid in lock.all_ids():
             lock.forbidden_track_ids.discard(tid)
 
-        is_body = id(chosen) in body_box_map
         dt = ts - lock.last_seen_at
         if is_body or not lock.anchor_is_body:
             cbox = body_box_map[id(chosen)] if is_body else chosen.xyxy
@@ -390,34 +415,77 @@ class TargetSelector:
         def _c_box(cand: Candidate) -> tuple[float, float, float, float]:
             return body_box_map.get(id(cand), cand.xyxy)
 
-        id_matches: list[Candidate] = []
+        dt_gap = ts - lock.last_seen_at
+        shift_cap = max(36.0, lock.anchor_w * 2.0, lock.anchor_h * 0.9)
+        ext_dt = min(max(0.0, dt_gap), 0.20)
+        dx_pred = max(-shift_cap, min(shift_cap, lock.vx_px * ext_dt))
+        dy_pred = max(-shift_cap, min(shift_cap, lock.vy_px * ext_dt))
+        pred_cx = lock.anchor_cx + dx_pred
+        pred_cy = lock.anchor_cy + dy_pred
+        cam_sx = float(cam_shift_px[0]) if cam_shift_px else 0.0
+        cam_sy = float(cam_shift_px[1]) if cam_shift_px else 0.0
+        shift_mag = math.hypot(cam_sx, cam_sy)
+        cam_exp_cx = lock.anchor_cx - cam_sx
+        cam_exp_cy = lock.anchor_cy - cam_sy
+
+        raw_id_matches: list[Candidate] = []
         for cand in aim_candidates:
             als = _c_aliases(cand)
             if (cand.track_id is not None and cand.track_id == lock.track_id) or (als & locked_ids):
-                id_matches.append(cand)
+                raw_id_matches.append(cand)
 
-        if id_matches:
-            if len(id_matches) == 1:
-                return id_matches[0]
-            return min(
-                id_matches,
-                key=lambda cand: math.hypot(
-                    0.5 * (_c_box(cand)[0] + _c_box(cand)[2]) - lock.anchor_cx,
-                    0.5 * (_c_box(cand)[1] + _c_box(cand)[3]) - lock.anchor_cy,
-                ),
+        if raw_id_matches:
+            jump_limit = (
+                max(135.0, lock.anchor_w * 3.6, lock.anchor_h * 1.9, shift_mag * 2.4 + 80.0)
+                + max(0.0, dt_gap) * 320.0
             )
+            valid_id_matches: list[tuple[float, int, Candidate]] = []
+            for cand in raw_id_matches:
+                cbox = _c_box(cand)
+                ccx = 0.5 * (cbox[0] + cbox[2])
+                ccy = 0.5 * (cbox[1] + cbox[3])
+                d_pred = math.hypot(ccx - pred_cx, ccy - pred_cy)
+                d_anchor = math.hypot(ccx - lock.anchor_cx, ccy - lock.anchor_cy)
+                d_cam = math.hypot(ccx - cam_exp_cx, ccy - cam_exp_cy) if shift_mag >= 4.0 else d_anchor
+                d_ref = min(d_pred, d_anchor, d_cam)
+                is_primary = int(cand.track_id is not None and cand.track_id == lock.track_id)
 
-        dt_gap = ts - lock.last_seen_at
+                # Reject alias-only teleports onto forbidden bystanders or extreme impossible jumps.
+                bystander_hijack = False
+                if (not is_primary) and lock.forbidden_boxes and d_ref > max(48.0, lock.anchor_w * 1.5):
+                    d_other = min(math.hypot(ccx - fx, ccy - fy) for fx, fy, _, _ in lock.forbidden_boxes)
+                    if d_other < max(22.0, lock.anchor_w * 0.75) and d_other < d_ref * 0.60:
+                        bystander_hijack = True
+                if d_ref > jump_limit or bystander_hijack or ((not is_primary) and d_ref > max(70.0, lock.anchor_w * 2.2) and len(raw_id_matches) >= 2):
+                    for bad_tid in _c_aliases(cand):
+                        lock.alias_ids.discard(bad_tid)
+                        if bad_tid != lock.track_id:
+                            lock.forbidden_track_ids.add(bad_tid)
+                    continue
+                valid_id_matches.append((d_ref, -is_primary, cand))
+
+            if valid_id_matches:
+                valid_id_matches.sort(key=lambda item: (item[0] - (8.0 if item[1] < 0 else 0.0), item[0]))
+                best_cand = valid_id_matches[0][2]
+                # If two distinct candidates simultaneously claimed lock IDs (alias collision),
+                # immediately evict the loser's IDs so future frame drops cannot ping-pong.
+                if len(valid_id_matches) > 1:
+                    winner_ids = _c_aliases(best_cand)
+                    if best_cand.track_id is not None:
+                        winner_ids.add(best_cand.track_id)
+                    for _, _, loser in valid_id_matches[1:]:
+                        for bad_tid in _c_aliases(loser):
+                            if bad_tid not in winner_ids:
+                                lock.alias_ids.discard(bad_tid)
+                                lock.forbidden_track_ids.add(bad_tid)
+                return best_cand
+
         max_spatial_gap = 0.18 if lock.track_id is None else 0.45
         if dt_gap < 0.0 or dt_gap > max_spatial_gap:
             return None
 
-        shift_cap = max(36.0, lock.anchor_w * 2.0, lock.anchor_h * 0.9)
-        ext_dt = min(dt_gap, 0.20)
-        dx = max(-shift_cap, min(shift_cap, lock.vx_px * ext_dt))
-        dy = max(-shift_cap, min(shift_cap, lock.vy_px * ext_dt))
-        pred_cx = lock.anchor_cx + dx
-        pred_cy = lock.anchor_cy + dy
+        dx = dx_pred
+        dy = dy_pred
         pred_box = (
             lock.anchor_xyxy[0] + dx,
             lock.anchor_xyxy[1] + dy,
@@ -426,9 +494,6 @@ class TargetSelector:
         )
         gate = max(28.0, min(95.0, max(lock.anchor_w, lock.anchor_h) * 0.90) + dt_gap * 140.0)
         anchor_area = max(1.0, lock.anchor_w * lock.anchor_h)
-        cam_sx = float(cam_shift_px[0]) if cam_shift_px else 0.0
-        cam_sy = float(cam_shift_px[1]) if cam_shift_px else 0.0
-        shift_mag = math.hypot(cam_sx, cam_sy)
         if shift_mag >= 4.0 and dt_gap <= 0.25:
             ray_ux = -cam_sx / shift_mag
             ray_uy = -cam_sy / shift_mag
@@ -633,7 +698,7 @@ class TargetSelector:
         eff_strength = max(0.10, min(1.00, float(getattr(c, "lock_strength", 0.50))))
         eff_head_hold_ms = float(c.head_hold_ms)
         if eff_strength >= 0.85 and eff_head_hold_ms > 0.0:
-            eff_head_hold_ms = max(eff_head_hold_ms, 220.0 if eff_strength >= 0.95 else 200.0)
+            eff_head_hold_ms = max(eff_head_hold_ms, 340.0 if eff_strength >= 0.95 else 300.0)
 
         # Prune expired head anchors.
         if self._head_anchors and eff_head_hold_ms > 0.0:
@@ -647,10 +712,13 @@ class TargetSelector:
         grace_s = max(0.0, float(getattr(c, "lost_grace_ms", 0.0)) / 1000.0)
         if aim_active and grace_s > 0.0 and eff_strength >= 0.85:
             grace_s = max(grace_s, 0.120 if eff_strength >= 0.95 else 0.100)
+        hold_release_s = max(0.0, float(getattr(c, "hold_release_ms", 460.0)) / 1000.0)
         eligible = self._eligible(candidates)
         if not eligible:
             if strict_lock and self._hold_lock is not None:
-                return None
+                if not self._hold_lock_expired(self._hold_lock, ts, hold_release_s):
+                    return None
+                self._hold_lock = None
             if (
                 self.last_track_id is not None
                 and self._last_seen_time is not None
@@ -672,7 +740,9 @@ class TargetSelector:
                 eligible = [x for x in eligible if x.visible]
             if not eligible:
                 if strict_lock and self._hold_lock is not None:
-                    return None
+                    if not self._hold_lock_expired(self._hold_lock, ts, hold_release_s):
+                        return None
+                    self._hold_lock = None
                 if (
                     self.last_track_id is not None
                     and self._last_seen_time is not None
@@ -885,7 +955,9 @@ class TargetSelector:
                 ]
             if not confirmed:
                 if strict_lock and self._hold_lock is not None:
-                    return None
+                    if not self._hold_lock_expired(self._hold_lock, ts, hold_release_s):
+                        return None
+                    self._hold_lock = None
                 if (
                     self.last_track_id is not None
                     and self._last_seen_time is not None
@@ -898,7 +970,9 @@ class TargetSelector:
 
         if not aim_candidates:
             if strict_lock and self._hold_lock is not None:
-                return None
+                if not self._hold_lock_expired(self._hold_lock, ts, hold_release_s):
+                    return None
+                self._hold_lock = None
             if (
                 self.last_track_id is not None
                 and self._last_seen_time is not None
@@ -946,41 +1020,53 @@ class TargetSelector:
                     self._hold_lock, aim_candidates, body_box_map, alias_map, ts, cam_shift_px=cam_shift_px
                 )
                 if chosen is None:
-                    # Keep tracking known bystanders across missing-target frames so they
-                    # cannot drift into the last lock zone and hijack it, without blacklisting
-                    # the locked target itself if it briefly flickers or recovers.
                     lock = self._hold_lock
-                    own_ids = lock.all_ids()
-                    updated_fb: list[tuple[float, float, float, float]] = []
-                    for cand in aim_candidates:
-                        als = _aliases_for(cand)
-                        if als & own_ids:
-                            continue
-                        cbox = body_box_map.get(id(cand), cand.xyxy)
-                        ccx = 0.5 * (cbox[0] + cbox[2])
-                        ccy = 0.5 * (cbox[1] + cbox[3])
-                        cw = max(1.0, cbox[2] - cbox[0])
-                        ch = max(1.0, cbox[3] - cbox[1])
-                        is_known_tid = bool(als & lock.forbidden_track_ids)
-                        d_anchor = math.hypot(ccx - lock.anchor_cx, ccy - lock.anchor_cy)
-                        d_other = (
-                            min(math.hypot(ccx - fx, ccy - fy) for fx, fy, _, _ in lock.forbidden_boxes)
-                            if lock.forbidden_boxes
-                            else float("inf")
+                    if self._hold_lock_expired(lock, ts, hold_release_s):
+                        self._clear_strict_lock_state()
+                        chosen = min(aim_candidates, key=score)
+                        chosen_als = _aliases_for(chosen)
+                        self._start_hold_lock(
+                            chosen, chosen_als, aim_candidates, body_box_map, alias_map, ts
                         )
-                        if is_known_tid or (lock.forbidden_boxes and d_other <= d_anchor * 0.90):
-                            updated_fb.append((ccx, ccy, cw, ch))
-                            for tid in als:
-                                lock.forbidden_track_ids.add(tid)
-                    if updated_fb:
-                        lock.forbidden_boxes = updated_fb[:16]
-                    return None
-                prev = chosen
-                chosen_als = _aliases_for(chosen)
-                self._update_hold_lock(
-                    self._hold_lock, chosen, chosen_als, aim_candidates, body_box_map, alias_map, ts
-                )
-                chosen.lock_id = self._hold_lock.canonical_id
+                        chosen.lock_id = self._hold_lock.canonical_id
+                        prev = chosen
+                    else:
+                        # Keep tracking already-known bystanders across missing-target frames so they
+                        # cannot drift into the last lock zone and hijack it, without blacklisting
+                        # brand-new enemies appearing elsewhere or the locked target itself.
+                        own_ids = lock.all_ids()
+                        updated_fb: list[tuple[float, float, float, float]] = []
+                        for cand in aim_candidates:
+                            als = _aliases_for(cand)
+                            if als & own_ids:
+                                continue
+                            cbox = body_box_map.get(id(cand), cand.xyxy)
+                            ccx = 0.5 * (cbox[0] + cbox[2])
+                            ccy = 0.5 * (cbox[1] + cbox[3])
+                            cw = max(1.0, cbox[2] - cbox[0])
+                            ch = max(1.0, cbox[3] - cbox[1])
+                            is_known_tid = bool(als & lock.forbidden_track_ids)
+                            d_anchor = math.hypot(ccx - lock.anchor_cx, ccy - lock.anchor_cy)
+                            d_other = (
+                                min(math.hypot(ccx - fx, ccy - fy) for fx, fy, _, _ in lock.forbidden_boxes)
+                                if lock.forbidden_boxes
+                                else float("inf")
+                            )
+                            bystander_gate = max(36.0, min(cw, ch) * 1.15)
+                            if is_known_tid or (lock.forbidden_boxes and d_other <= bystander_gate and d_other < d_anchor * 0.65):
+                                updated_fb.append((ccx, ccy, cw, ch))
+                                for tid in als:
+                                    lock.forbidden_track_ids.add(tid)
+                        if updated_fb:
+                            lock.forbidden_boxes = updated_fb[:16]
+                        return None
+                else:
+                    prev = chosen
+                    chosen_als = _aliases_for(chosen)
+                    self._update_hold_lock(
+                        self._hold_lock, chosen, chosen_als, aim_candidates, body_box_map, alias_map, ts
+                    )
+                    chosen.lock_id = self._hold_lock.canonical_id
             else:
                 if self.last_track_id is not None:
                     prev = next((cand for cand in aim_candidates if cand.track_id == self.last_track_id), None)

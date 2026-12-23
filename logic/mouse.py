@@ -23,10 +23,66 @@ from logic.aim_engine import (
     step_lock_strength,
 )
 from logic.aim_profile import build_parameters, effective_values
-from logic.game_profiles import detect_foreground_game, detect_foreground_game_state
+from logic.game_profiles import detect_foreground_game, detect_foreground_game_state, is_foreground_non_game
 from logic.session_diag import get_cursor_pos, session_diag
 from logic.shooting import shooting
 from logic.visual import visuals
+
+_REAL_DETECT_FG_STATE = detect_foreground_game_state
+_REAL_IS_FG_NON_GAME = is_foreground_non_game
+
+
+def _is_process_elevated() -> bool:
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())
+    except Exception:
+        return False
+
+
+def _is_foreground_process_elevated() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        advapi32 = ctypes.windll.advapi32
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return False
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(wintypes.HWND(hwnd), ctypes.byref(pid))
+        if not pid.value or int(pid.value) == os.getpid():
+            return False
+        h_proc = kernel32.OpenProcess(0x1000, False, pid.value)
+        if not h_proc:
+            # Access denied on an elevated/protected foreground process implies UIPI mismatch.
+            return int(ctypes.GetLastError() or 0) == 5
+        try:
+            h_tok = wintypes.HANDLE()
+            if not advapi32.OpenProcessToken(h_proc, 0x0008, ctypes.byref(h_tok)):
+                return False
+            try:
+                elev = wintypes.DWORD(0)
+                ret_len = wintypes.DWORD(0)
+                if advapi32.GetTokenInformation(h_tok, 20, ctypes.byref(elev), ctypes.sizeof(elev), ctypes.byref(ret_len)):
+                    return bool(elev.value)
+            finally:
+                kernel32.CloseHandle(h_tok)
+        finally:
+            kernel32.CloseHandle(h_proc)
+    except Exception:
+        pass
+    return False
+
+
+_REAL_IS_FG_ELEVATED = _is_foreground_process_elevated
 
 
 class MouseThread:
@@ -37,11 +93,21 @@ class MouseThread:
         self._warned_input_unavailable = False
         self._warned_ghub_fallback = False
         self._warned_makcu_unavailable = False
+        self._warned_uipi_elevation = False
+        self._is_admin = _is_process_elevated()
+        self._foreground_is_elevated = False
+        self._makcu_btn_cache: dict[str, tuple[float, bool, bool]] = {}
         self._monitor_size = (0, 0)
         self._capture_size = (0, 0)
         self._detected_game = detect_foreground_game()
+        self._foreground_is_own_window = False
+        self._foreground_is_non_game = (
+            bool(is_foreground_non_game())
+            if self._detected_game is None and is_foreground_non_game is _REAL_IS_FG_NON_GAME
+            else False
+        )
         self._last_game_poll = 0.0
-        self._game_poll_interval = 0.35
+        self._game_poll_interval = 0.10
         self._lag_by_profile: dict[str, float] = {}
         self._gain_scale_by_profile: dict[str, float] = {}
         self._recent_tracker_moves: deque[tuple[float, float, float]] = deque(maxlen=16)
@@ -93,16 +159,47 @@ class MouseThread:
             capture_height=ch,
         )
 
+    def _update_foreground_flags(self, detected, is_own_window: bool) -> None:
+        self._foreground_is_own_window = bool(is_own_window)
+        if is_own_window or detected is not None:
+            self._foreground_is_non_game = False
+        elif detect_foreground_game_state is _REAL_DETECT_FG_STATE or is_foreground_non_game is not _REAL_IS_FG_NON_GAME:
+            self._foreground_is_non_game = bool(is_foreground_non_game())
+        else:
+            self._foreground_is_non_game = False
+        if not is_own_window and (
+            detect_foreground_game_state is _REAL_DETECT_FG_STATE
+            or _is_foreground_process_elevated is not _REAL_IS_FG_ELEVATED
+        ):
+            self._foreground_is_elevated = bool(_is_foreground_process_elevated())
+        else:
+            self._foreground_is_elevated = False
+        if (
+            os.name == "nt"
+            and not self._is_admin
+            and self._foreground_is_elevated
+            and detected is not None
+            and not self._warned_uipi_elevation
+        ):
+            logger.warning(
+                "[Hotkeys] Foreground game (%s) is running as Administrator while Aimbot is non-elevated; "
+                "Windows UIPI blocks GetAsyncKeyState hotkeys. Run run_makcu.bat as Administrator "
+                "(mouse buttons will try MAKCU serial fallback).",
+                detected,
+            )
+            self._warned_uipi_elevation = True
+
     def poll_game_profile(self, force=False):
         """When profile is 'auto', follow the foreground CS2/OW2 window."""
-        if str(getattr(cfg, "aim_game_profile", "auto")).strip().lower() != "auto":
-            return
         now = time.perf_counter()
         if not force and now - self._last_game_poll < self._game_poll_interval:
             return
         self._last_game_poll = now
         detected, is_own_window = detect_foreground_game_state()
+        self._update_foreground_flags(detected, bool(is_own_window))
         if is_own_window:
+            return
+        if str(getattr(cfg, "aim_game_profile", "auto")).strip().lower() != "auto":
             return
         if detected != self._detected_game:
             old_key = self._active_profile_key()
@@ -209,8 +306,9 @@ class MouseThread:
         old_key = self._active_profile_key()
         self._lag_by_profile[old_key] = self.controller.est_lag_s
         self._gain_scale_by_profile[old_key] = self.controller.eff_gain_scale
+        detected, is_own_window = detect_foreground_game_state()
+        self._update_foreground_flags(detected, bool(is_own_window))
         if str(getattr(cfg, "aim_game_profile", "auto")).strip().lower() == "auto":
-            detected, is_own_window = detect_foreground_game_state()
             if not is_own_window:
                 self._detected_game = detected
             self._last_game_poll = time.perf_counter()
@@ -266,10 +364,16 @@ class MouseThread:
         return self.controller.angle_to_pixel_offset(dx_deg, dy_deg)
 
     def is_lock_track_active(self) -> bool:
-        return bool(self.get_lock_track_key_state())
+        if self.get_lock_track_key_state():
+            return True
+        if cfg.mouse_auto_aim and not (self._foreground_is_own_window or self._foreground_is_non_game):
+            return bool(getattr(cfg, "aim_always_lock_track", True))
+        return False
 
     def is_aim_active(self) -> bool:
-        return bool(cfg.mouse_auto_aim or self.get_shooting_key_state() or self.get_lock_track_key_state())
+        if self.get_shooting_key_state() or self.get_lock_track_key_state():
+            return True
+        return bool(cfg.mouse_auto_aim and not (self._foreground_is_own_window or self._foreground_is_non_game))
 
     # ------------------------------------------------------------- processing
     def process_data(self, data):
@@ -313,7 +417,7 @@ class MouseThread:
 
         shooting_state = self.get_shooting_key_state()
         lock_track_state = self.get_lock_track_key_state()
-        aim_active = bool(shooting_state or lock_track_state or cfg.mouse_auto_aim)
+        aim_active = self.is_aim_active()
         self.visualize_target(target_x, target_y, target_cls)
 
         # Trigger checks the geometric box bounds (not vertically shifted aim offset).
@@ -437,7 +541,7 @@ class MouseThread:
             }
             return True
 
-        if shooting_state or cfg.mouse_auto_aim:
+        if shooting_state or (cfg.mouse_auto_aim and not (self._foreground_is_own_window or self._foreground_is_non_game)):
             diag_on = bool(session_diag.enabled)
             cursor_before = get_cursor_pos() if diag_on else None
             use_makcu = bool(getattr(cfg, "makcu_move", False))
@@ -470,6 +574,8 @@ class MouseThread:
                     self._warned_makcu_unavailable = False
                 info = {
                     "backend": "makcu",
+                    "port": getattr(self.makcu, "connected_port", None),
+                    "baud": getattr(self.makcu, "active_baudrate", None),
                     "req_x": move_x,
                     "req_y": move_y,
                     "dispatched": ok,
@@ -525,15 +631,53 @@ class MouseThread:
             logger.error("[Mouse] Input backend error: %s", exc)
             return False
 
+    def _is_key_pressed(self, key_name: str) -> bool:
+        name = str(key_name or "").strip()
+        if not name or name.lower() == "none":
+            return False
+        if input_backend.is_pressed(name):
+            self._makcu_btn_cache[name] = (time.monotonic(), True, True)
+            return True
+
+        if (
+            getattr(cfg, "makcu_move", False)
+            and self.makcu is not None
+            and getattr(self.makcu, "is_connected", False)
+            and hasattr(self.makcu, "query_button")
+            and (self._foreground_is_elevated or self._detected_game is not None)
+        ):
+            try:
+                from logic.makcu import MAKCU_MOUSE_BUTTON_MAP
+            except Exception:
+                return False
+            if name not in MAKCU_MOUSE_BUTTON_MAP and name.lower() not in MAKCU_MOUSE_BUTTON_MAP:
+                return False
+            now = time.monotonic()
+            cached = self._makcu_btn_cache.get(name)
+            if cached is not None:
+                last_ts, last_state, supported = cached
+                if not supported and (now - last_ts) < 0.50:
+                    return False
+                interval = 0.025 if (last_state or self._foreground_is_elevated) else 0.040
+                if (now - last_ts) < interval:
+                    return bool(last_state)
+            state = self.makcu.query_button(name, wait_s=0.020)
+            if state is None:
+                self._makcu_btn_cache[name] = (now, False, False)
+                return False
+            self._makcu_btn_cache[name] = (now, bool(state), True)
+            return bool(state)
+        return False
+
     def get_shooting_key_state(self):
         for key_name in cfg.hotkey_targeting_list:
-            if input_backend.is_pressed(key_name.strip()):
+            if self._is_key_pressed(key_name):
                 return True
         return False
 
     def get_lock_track_key_state(self):
         for key_name in getattr(cfg, "hotkey_lock_track_list", ()):
-            if input_backend.is_pressed(key_name.strip()):
+            if self._is_key_pressed(key_name):
                 return True
         return False
 

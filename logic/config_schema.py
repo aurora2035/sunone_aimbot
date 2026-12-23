@@ -71,6 +71,8 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
     ("Aim", "aim_switch_max_radius", "float", 0.35),
     ("Aim", "aim_lock_strength", "float", 0.50),
     ("Aim", "aim_lock_strength_beep", "bool", True),
+    ("Aim", "aim_always_lock_track", "bool", True),
+    ("Aim", "aim_hold_release_ms", "float", 460.0),
     ("Aim", "aim_bone_mode", "str", "head_priority"),
     ("Aim", "aim_head_y_offset", "float", 0.06),
     ("Aim", "aim_head_fallback_y_offset", "float", 0.38),
@@ -85,8 +87,8 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
     ("Aim", "aim_visibility_mode", "str", "off"),
     ("Aim", "aim_visibility_iou", "float", 0.15),
 
-    ("Hotkeys", "hotkey_targeting", "str", "RightMouseButton"),
-    ("Hotkeys", "hotkey_lock_track", "str", "CapsLock"),
+    ("Hotkeys", "hotkey_targeting", "str", "None"),
+    ("Hotkeys", "hotkey_lock_track", "str", "None"),
     ("Hotkeys", "hotkey_lock_strength", "str", "F5"),
     ("Hotkeys", "hotkey_lock_strength_down", "str", "None"),
     ("Hotkeys", "hotkey_exit", "str", "F2"),
@@ -100,7 +102,7 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
     ("Mouse", "mouse_min_speed_multiplier", "float", 0.1),
     ("Mouse", "mouse_max_speed_multiplier", "float", 1.0),
     ("Mouse", "mouse_lock_target", "bool", False),
-    ("Mouse", "mouse_auto_aim", "bool", False),
+    ("Mouse", "mouse_auto_aim", "bool", True),
     ("Mouse", "mouse_ghub", "bool", False),
     ("Mouse", "mouse_rzr", "bool", False),
 

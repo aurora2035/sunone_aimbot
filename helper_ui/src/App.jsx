@@ -54,7 +54,7 @@ const CONFIG_SAVE_DEBOUNCE_MS = 350;
 const TOAST_LIMIT = 4;
 const TOAST_DURATION_MS = 4500;
 const ERROR_TOAST_DURATION_MS = 9000;
-const DETECTION_SIZE_PRESETS = [320, 640, 160];
+const DETECTION_SIZE_PRESETS = [416, 320, 640, 160];
 const STREAM_STATUS_PREFIX = "__SUNONE_HELPER_STREAM_STATUS__";
 const HELPER_TOKEN_COOKIE = "sunone_helper_token";
 const HELPER_TOKEN_HEADER = "X-Sunone-Helper-Token";
@@ -687,6 +687,8 @@ function App() {
           { key: "aim_switch_max_radius", label: "Post-kill switch max radius", type: "number", step: 0.05, min: 0, max: 1, advanced: true, help: "Max normalized screen radius for auto-switching after a kill (0 disables)." },
           { key: "aim_lock_strength", label: "Lock adhesion strength (0.10-1.00)", type: "number", step: 0.05, min: 0.10, max: 1.00, help: "0.25=Light, 0.50=Balanced, 0.75=Strong, 0.90=Sniper, 1.00=MAX Glue (tight head lock)." },
           { key: "aim_lock_strength_beep", label: "Lock strength switch beep", type: "bool", advanced: true, help: "Play short audio pitch feedback when switching lock adhesion via hotkey." },
+          { key: "aim_always_lock_track", label: "Auto-aim keeps single-target lock", type: "bool", help: "When Mouse Auto Aim is enabled (no hold hotkey), keep strict single-enemy lock without bystander switching." },
+          { key: "aim_hold_release_ms", label: "Strict-lock stale release timeout (ms)", type: "number", step: 20, min: 0, max: 5000, advanced: true, help: "Auto-release strict target lock after the tracked enemy is gone longer than this timeout (0=never release until key-up)." },
           {
             key: "aim_bone_mode",
             label: "Bone priority",

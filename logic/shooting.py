@@ -137,7 +137,7 @@ class Shooting(threading.Thread):
             self._ensure_hardware(target_backend)
             should_press = False
 
-            if cfg.mouse_auto_aim and bScope:
+            if cfg.mouse_auto_aim and (cfg.auto_shoot or cfg.triggerbot or cfg.force_click) and bScope:
                 should_press = True
             elif cfg.auto_shoot and cfg.triggerbot:
                 should_press = bool(bScope)

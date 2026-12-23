@@ -657,10 +657,11 @@ class TestHumanizeAndMouseIntegration(unittest.TestCase):
             cfg.auto_shoot = True
             cfg.bScope_multiplier = 1.0
             try:
-                # Target body centre at (160, 160), height=60, aim_y shifted to 136 (body_y_offset=0.4).
-                # Geometric box spans y=[130..190], so crosshair (160, 160) IS inside bScope even though aim_y=136!
+                # Target body centre at crosshair, height=60, aim_y shifted up by 24px (body_y_offset=0.4).
+                # Geometric box spans +-20px x +-30px around crosshair -> inside bScope even when aim_y is shifted up!
+                cx, cy = m.center_x, m.center_y
                 m.process_data({
-                    "x": 160.0, "y": 136.0, "box_x": 160.0, "box_y": 160.0,
+                    "x": cx, "y": cy - 24.0, "box_x": cx, "box_y": cy,
                     "w": 40.0, "h": 60.0, "cls": 0, "track_id": 1, "timestamp": 10.0,
                 })
                 self.assertTrue(m.bScope)
@@ -875,8 +876,9 @@ class TestMakcuDriverAndIntegration(unittest.TestCase):
             cfg.mouse_rzr = False
             m.makcu = fake_dev
             try:
+                cx, cy = m.center_x, m.center_y
                 out = m.process_data({
-                    "x": 210.0, "y": 160.0, "box_x": 210.0, "box_y": 160.0,
+                    "x": cx + 50.0, "y": cy, "box_x": cx + 50.0, "box_y": cy,
                     "w": 40.0, "h": 60.0, "cls": 0, "track_id": 1, "timestamp": 20.0,
                 })
                 self.assertGreater(out.move_x, 0)
@@ -888,7 +890,7 @@ class TestMakcuDriverAndIntegration(unittest.TestCase):
                 fake_ser.fail_on_move = True
                 prev_cam_x = m.controller.camera_angle_x
                 out2 = m.process_data({
-                    "x": 220.0, "y": 160.0, "box_x": 220.0, "box_y": 160.0,
+                    "x": cx + 60.0, "y": cy, "box_x": cx + 60.0, "box_y": cy,
                     "w": 40.0, "h": 60.0, "cls": 0, "track_id": 1, "timestamp": 20.016,
                 })
                 self.assertGreater(out2.move_x, 0)
@@ -1690,8 +1692,14 @@ class TestAuditRegressionFixes(unittest.TestCase):
 
         root = pathlib.Path(__file__).resolve().parent.parent
         c_real = Config(path=root / "config.ini", window_names_path=root / "window_names.txt")
-        self.assertEqual(c_real.hotkey_lock_track, "CapsLock")
-        self.assertEqual(c_real.hotkey_lock_track_list, ["CapsLock"])
+        self.assertFalse(c_real.mouse_auto_aim)
+        self.assertTrue(getattr(c_real, "aim_always_lock_track", True))
+        self.assertNotIn(str(c_real.hotkey_lock_track or ""), ("", "None"))
+        self.assertGreaterEqual(len(c_real.hotkey_lock_track_list), 1)
+        self.assertIn(c_real.hotkey_lock_track, c_real.hotkey_lock_track_list)
+        self.assertEqual(c_real.hotkey_targeting, "None")
+        self.assertEqual(c_real.hotkey_targeting_list, [])
+        self.assertAlmostEqual(c_real.aim_ow2_sensitivity, 15.0)
 
         saved = {
             k: sys.modules.get(k)
@@ -1743,6 +1751,7 @@ class TestAuditRegressionFixes(unittest.TestCase):
                 cfg.mouse_auto_aim, cfg.mouse_ghub, cfg.makcu_move, cfg.arduino_move, cfg.mouse_rzr,
                 cfg.auto_shoot, cfg.triggerbot, cfg.show_window, cfg.show_overlay,
                 cfg.aim_game_profile, cfg.aim_tracker_required,
+                cfg.detection_window_width, cfg.detection_window_height,
             )
             try:
                 cfg.hotkey_lock_track = "CapsLock"
@@ -1760,9 +1769,13 @@ class TestAuditRegressionFixes(unittest.TestCase):
                 cfg.show_overlay = False
                 cfg.aim_game_profile = "off"
                 cfg.aim_tracker_required = False
+                cfg.detection_window_width = 320
+                cfg.detection_window_height = 320
 
                 with patch.object(mouse_mod, "detect_foreground_game_state", return_value=(None, False)):
                     m = mouse_mod.MouseThread()
+                    m._capture_size = (320, 320)
+                    m.update_settings()
                     mouse_mod.mouse = m
                     parser = fp_mod.FrameParser()
 
@@ -1831,6 +1844,7 @@ class TestAuditRegressionFixes(unittest.TestCase):
                     cfg.mouse_auto_aim, cfg.mouse_ghub, cfg.makcu_move, cfg.arduino_move, cfg.mouse_rzr,
                     cfg.auto_shoot, cfg.triggerbot, cfg.show_window, cfg.show_overlay,
                     cfg.aim_game_profile, cfg.aim_tracker_required,
+                    cfg.detection_window_width, cfg.detection_window_height,
                 ) = orig_vals
         finally:
             sys.modules.pop("logic.frame_parser", None)
@@ -1848,7 +1862,9 @@ class TestAuditRegressionFixes(unittest.TestCase):
             shutil.copy(root / "config.ini", tmp_cfg)
             with patch.object(helper_api, "CONFIG_PATH", tmp_cfg):
                 snap1 = helper_api._snapshot_config()
-                self.assertEqual(snap1["hotkey_lock_track"], ["CapsLock"])
+                self.assertFalse(snap1["mouse_auto_aim"])
+                self.assertEqual(snap1["hotkey_lock_track"], c_real.hotkey_lock_track_list)
+                self.assertEqual(snap1["hotkey_targeting"], [])
                 helper_api._save_config_field("hotkey_lock_track", ["LeftAlt", "CapsLock"])
                 snap2 = helper_api._snapshot_config()
                 self.assertEqual(snap2["hotkey_lock_track"], ["LeftAlt", "CapsLock"])

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import time
 
 import torch
@@ -81,6 +82,7 @@ def init():
     from logic.frame_parser import frameParser
     from logic.hotkeys_watcher import hotkeys_watcher
     from logic.mouse import mouse
+    from logic.buttons import Buttons
     from logic.session_diag import session_diag
     from logic.shooting import shooting
 
@@ -95,6 +97,19 @@ def init():
     warmup_image, _ = capture.get_frame_with_time()
     mouse.refresh_monitor_size()
     mouse.update_settings()
+    is_admin = bool(getattr(mouse, "_is_admin", True))
+    logger.info(
+        "[Runtime] admin=%s | lock_track=%s | targeting=%s | auto_aim=%s",
+        is_admin,
+        Buttons.describe(str(getattr(cfg, "hotkey_lock_track", "None"))),
+        Buttons.describe(str(getattr(cfg, "hotkey_targeting", "None"))),
+        bool(getattr(cfg, "mouse_auto_aim", False)),
+    )
+    if not is_admin and os.name == "nt":
+        logger.warning(
+            "[Runtime] Running without Administrator privileges; if your game runs elevated (e.g. Overwatch/OWNeacClient), "
+            "run run_makcu.bat as Administrator so Windows UIPI never blocks hotkeys (mouse buttons also try MAKCU serial fallback)."
+        )
     if getattr(cfg, "diag_lock_track_log", True):
         session_diag.enable(base_dir="logs", cfg=cfg, capture=capture, mouse=mouse)
     warmup(model, warmup_image)

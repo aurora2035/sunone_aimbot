@@ -185,13 +185,28 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
     a_oh = 0
     oh_area = 0
 
-    # 1. Overhead healthbar + nameplate band (authoritative signal).
+    # 1. Overhead healthbar + nameplate band (primary tight band for enemy & ally;
+    #    extended high-altitude band 0.36..0.64*bh strictly ABOVE y1 specifically catches
+    #    elevated OW2 teammate chevrons/nameplates even when red-skin armor enters y1..y1+8).
     oh_y1 = max(0, int(round(y1 - max(10.0, 0.36 * bh))))
     oh_y2 = min(img_h, int(round(y1 + max(3.0, 0.05 * bh))))
     if ix2 > ix1 and oh_y2 > oh_y1:
         oh_slice = image_bgr[oh_y1:oh_y2, ix1:ix2]
         e_oh, a_oh = _count_enemy_ally_pixels(oh_slice, mode)
         oh_area = int(oh_slice.shape[0] * oh_slice.shape[1])
+
+    e_hi = 0
+    a_hi = 0
+    hi_y1 = max(0, int(round(y1 - max(16.0, 0.64 * bh))))
+    hi_y2 = min(img_h, int(round(y1 + 1.0)))
+    if bh >= 40.0 and ix2 > ix1 and hi_y2 > hi_y1:
+        hi_slice = image_bgr[hi_y1:hi_y2, ix1:ix2]
+        e_hi, a_hi = _count_enemy_ally_pixels(hi_slice, mode)
+        hi_area = int(hi_slice.shape[0] * hi_slice.shape[1])
+        if a_hi >= 6 and e_hi <= 2 and (hi_area <= 0 or (a_hi / float(hi_area)) <= 0.65) and a_hi >= e_hi * 2:
+            a_oh = max(a_oh, a_hi)
+            if e_hi <= 2:
+                e_oh = min(e_oh, e_hi)
 
     # 2. Outer perimeter strips of the bounding box (outlines without center clothing).
     e_edge = 0
@@ -222,9 +237,15 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
     if oh_area > 0 and (a_oh / float(oh_area)) > 0.72 and a_edge < 4:
         a_oh = 0
 
-    if e_oh >= min_oh_enemy and e_oh >= max(4, int(a_oh * 1.5)) and a_edge <= max(10, e_oh * 2):
+    if e_oh >= min_oh_enemy and (
+        (a_oh <= 2 and a_edge <= max(22, e_oh * 3))
+        or (e_oh >= max(4, int(a_oh * 1.5)) and a_edge <= max(10, e_oh * 2))
+    ):
         return "enemy"
-    if a_oh >= min_oh_ally and a_oh >= max(4, int(e_oh * 1.8)) and e_edge <= max(12, a_oh * 2):
+    if a_oh >= min_oh_ally and (
+        (e_oh <= 2 and e_edge <= max(24, a_oh * 4))
+        or (a_oh >= max(4, int(e_oh * 1.8)) and e_edge <= max(12, a_oh * 2))
+    ):
         return "ally"
 
     enemy_total = e_oh * 3 + e_edge
@@ -551,6 +572,57 @@ class AllyMemory:
         return False
 
 
+def _is_ow2_revive_soul_badge(
+    image_bgr: np.ndarray,
+    box_xyxy: Sequence[float],
+    mode: str,
+) -> bool:
+    """Detect low-conf OW2 circular Mercy-revive / portrait badges with bright white rings."""
+    img_h, img_w = image_bgr.shape[:2]
+    x1, y1, x2, y2 = (float(v) for v in box_xyxy)
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    aspect = bw / bh
+    if aspect < 0.72 or aspect > 1.38 or bw < 14.0 or bh < 14.0:
+        return False
+
+    ix1 = max(0, int(round(x1 - 2)))
+    ix2 = min(img_w, int(round(x2 + 2)))
+    iy1 = max(0, int(round(y1 - 2)))
+    iy2 = min(img_h, int(round(y2 + 2)))
+    if ix2 - ix1 < 10 or iy2 - iy1 < 10:
+        return False
+
+    roi = image_bgr[iy1:iy2, ix1:ix2]
+    e_cnt, _ = _count_enemy_ally_pixels(roi, mode)
+    if e_cnt > 1:
+        return False
+
+    pad_x = max(2, min(8, int(round(0.16 * bw))))
+    pad_y = max(2, min(8, int(round(0.16 * bh))))
+    strips = [
+        roi[:pad_y, :],
+        roi[-pad_y:, :],
+        roi[:, :pad_x],
+        roi[:, -pad_x:],
+    ]
+    white_px = 0
+    total_px = 0
+    for strip in strips:
+        if strip.size == 0:
+            continue
+        b = strip[..., 0].astype(np.int16, copy=False)
+        g = strip[..., 1].astype(np.int16, copy=False)
+        r = strip[..., 2].astype(np.int16, copy=False)
+        maxc = np.maximum(np.maximum(r, g), b)
+        minc = np.minimum(np.minimum(r, g), b)
+        white = (minc >= 195) & (maxc >= 215) & ((maxc - minc) <= 36)
+        white_px += int(np.count_nonzero(white))
+        total_px += int(strip.shape[0] * strip.shape[1])
+
+    return total_px > 0 and (white_px / float(total_px)) >= 0.14
+
+
 def filter_ally_and_viewmodel_with_reasons(
     boxes_xyxy: Sequence[Sequence[float]],
     classes: Sequence[int],
@@ -562,11 +634,12 @@ def filter_ally_and_viewmodel_with_reasons(
     ignore_ally_occluded: bool = True,
     memory: Optional[AllyMemory] = None,
     now: Optional[float] = None,
+    confidences: Optional[Sequence[float]] = None,
 ) -> dict[int, str]:
     """Return mapping ``{detection_index: reason}`` for suppressed detections.
 
     Reasons include ``"viewmodel"``, ``"ally"``, ``"ally_head"``, ``"ally_fragment"``,
-    ``"ally_memory"``, ``"ally_memory_head"``, and ``"ally_occluded"``.
+    ``"ally_memory"``, ``"ally_memory_head"``, ``"ally_occluded"``, and ``"hud_icon"``.
     """
     n = len(boxes_xyxy)
     if n == 0:
@@ -619,6 +692,22 @@ def filter_ally_and_viewmodel_with_reasons(
             status = classify_player_box(image_bgr, b, mode)
         else:
             status = "unknown"
+        if (
+            status == "unknown"
+            and has_image
+            and mode.startswith("ow2_")
+            and not owned_heads[pi]
+            and confidences is not None
+            and pi < len(confidences)
+        ):
+            try:
+                b_conf = float(confidences[pi])
+            except (TypeError, ValueError):
+                b_conf = 1.0
+            if b_conf < 0.29 and _is_ow2_revive_soul_badge(image_bgr, b, mode):
+                body_status[pi] = "hud_icon"
+                reasons[pi] = "hud_icon"
+                continue
         body_status[pi] = status
         if status == "ally":
             reasons[pi] = "ally"
@@ -676,6 +765,15 @@ def filter_ally_and_viewmodel_with_reasons(
                     memory.evict_matching(hb, ts)
             elif memory is not None and memory.matches(hb, ts, is_head_candidate=True):
                 reasons[hi] = "ally_memory_head"
+            elif mode.startswith("ow2_") and confidences is not None and hi < len(confidences):
+                try:
+                    h_conf = float(confidences[hi])
+                except (TypeError, ValueError):
+                    h_conf = 1.0
+                if h_conf < 0.45:
+                    # Low-confidence standalone OW2 head without any body box or enemy outline
+                    # is typically a 2D hero portrait icon on walls/HUD or spray decal.
+                    reasons[hi] = "hud_icon"
 
     # 7. Suppress enemies completely blocked behind a foreground ally torso (no
     #    exposed head outside the foreground ally body), so shooting/aiming doesn't
@@ -725,6 +823,7 @@ def filter_ally_and_viewmodel_indices(
     ignore_ally_occluded: bool = True,
     memory: Optional[AllyMemory] = None,
     now: Optional[float] = None,
+    confidences: Optional[Sequence[float]] = None,
 ) -> set[int]:
     """Return detection indices that should be suppressed as allies or viewmodels."""
     return set(
@@ -739,5 +838,6 @@ def filter_ally_and_viewmodel_indices(
             ignore_ally_occluded=ignore_ally_occluded,
             memory=memory,
             now=now,
+            confidences=confidences,
         ).keys()
     )

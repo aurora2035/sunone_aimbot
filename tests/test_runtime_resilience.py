@@ -471,7 +471,8 @@ class TestLockStrengthAdjustmentAndSniperGlue(unittest.TestCase):
             aim_lock_strength=1.00,
         )
         built = build_parameters(cfg_max, 1920, 1080, detected_game="ow2")
-        self.assertGreaterEqual(built.max_counts_per_frame, 150.0)
+        self.assertGreaterEqual(built.max_counts_per_frame, 70.0)
+        self.assertLessEqual(built.max_counts_per_frame, 80.0)
         self.assertAlmostEqual(built.lock_strength, 1.00)
 
     def test_max_glue_selector_holds_hard_lock_without_flicker_steal(self):
@@ -590,13 +591,791 @@ class TestLockStrengthAdjustmentAndSniperGlue(unittest.TestCase):
                 hw.process_hotkeys(False)
                 self.assertAlmostEqual(tmp_cfg.aim_lock_strength, 1.00)
                 self.assertAlmostEqual(m.controller.params.lock_strength, 1.00)
-                self.assertGreaterEqual(m.controller.params.max_counts_per_frame, 150.0)
+                self.assertGreaterEqual(m.controller.params.max_counts_per_frame, 70.0)
                 self.assertFalse(tmp_cfg.reload_if_changed(verbose=False))
                 reloaded = Config(path=tmp_cfg_path, window_names_path=root / "window_names.txt")
                 self.assertAlmostEqual(reloaded.aim_lock_strength, 1.00)
         finally:
             for k in ("logic.hotkeys_watcher", "logic.mouse"):
                 sys.modules.pop(k, None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_hold_lock_expires_and_reacquires_after_target_death_without_key_release(self):
+        from logic.target_selector import Candidate, SelectorConfig, TargetSelector
+
+        sel = TargetSelector(SelectorConfig(
+            center_x=208.0,
+            center_y=208.0,
+            capture_width=416,
+            capture_height=416,
+            target_lock_mode="sticky",
+            lost_grace_ms=80.0,
+            lock_strength=1.00,
+            hold_release_ms=460.0,
+        ))
+        a = Candidate(0, x=220.0, y=208.0, w=34, h=80, cls=0, confidence=0.92, track_id=1, xyxy=(203, 168, 237, 248))
+        b = Candidate(1, x=300.0, y=208.0, w=34, h=80, cls=0, confidence=0.90, track_id=2, xyxy=(283, 168, 317, 248))
+        c1 = sel.select([a, b], now=1.000, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(c1)
+        self.assertEqual(c1.track_id, 1)
+
+        # Within hold_release_ms (e.g. +200ms), bystander B stays strictly blocked so brief drops do not flicker-steal.
+        self.assertIsNone(sel.select([b], now=1.200, aim_active=True, strict_lock=True))
+
+        # Past hold_release_ms (+500ms) while always-on strict lock stays active without key release,
+        # stale HoldLock releases cleanly and acquires the active enemy B instead of stalling on NO TARGET forever.
+        b_new = Candidate(0, x=290.0, y=208.0, w=34, h=80, cls=0, confidence=0.91, track_id=2, xyxy=(273, 168, 307, 248))
+        c_reacq = sel.select([b_new], now=1.500, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(c_reacq)
+        self.assertEqual(c_reacq.track_id, 2)
+
+        # Isolated target without bystanders releases even faster (>250ms) and acquires new enemy C cleanly.
+        sel_iso = TargetSelector(SelectorConfig(
+            center_x=208.0,
+            center_y=208.0,
+            capture_width=416,
+            capture_height=416,
+            hold_release_ms=460.0,
+        ))
+        solo = Candidate(0, x=215.0, y=208.0, w=34, h=80, cls=0, confidence=0.90, track_id=10, xyxy=(198, 168, 232, 248))
+        self.assertEqual(sel_iso.select([solo], now=2.000, aim_active=True, strict_lock=True).track_id, 10)
+        self.assertIsNone(sel_iso.select([], now=2.280, aim_active=True, strict_lock=True))
+        c_iso = Candidate(0, x=150.0, y=208.0, w=34, h=80, cls=0, confidence=0.92, track_id=11, xyxy=(133, 168, 167, 248))
+        re_iso = sel_iso.select([c_iso], now=2.300, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(re_iso)
+        self.assertEqual(re_iso.track_id, 11)
+
+    def test_inflight_anti_reversal_and_starvation_unlock(self):
+        p = AimParameters(
+            mode="angular",
+            yaw_deg_per_count=0.0066,
+            sensitivity=3.0,
+            horizontal_fov_deg=103.0,
+            monitor_width=1920,
+            monitor_height=1080,
+            capture_width=416,
+            capture_height=416,
+            smoothing=0.65,
+            input_lag_ms=8.0,
+            lock_strength=1.00,
+        )
+        ctrl = AimController(p)
+
+        # Case A: Target clearly to the right (+110px) while inflated eff_gain_scale has a slightly larger
+        # pending in-flight move; anti-reversal guard must never emit a backward leftward move_x < 0.
+        out0 = ctrl.process(318.0, 208.0, 1, timestamp=1.000, sent_time=1.005, active=True)
+        self.assertGreater(out0.move_x, 0)
+        # Artificially inflate inflight_x past angle_x right before the next frame to reproduce pre-fix reversal.
+        ctrl.eff_gain_scale = 5.0
+        for m in ctrl._moves:
+            m.dx_deg *= 2.0
+        out1 = ctrl.process(318.0, 208.0, 1, timestamp=1.016, sent_time=1.020, active=True)
+        self.assertGreaterEqual(out1.move_x, 0)
+
+        # Case B: High (eff_gain_scale, est_lag_s) starvation unlocks cleanly within ~12 frames and converges.
+        ctrl_s = AimController(p)
+        ctrl_s.process(320.0, 208.0, 9, timestamp=2.000, sent_time=2.005, active=True)
+        ctrl_s.eff_gain_scale = 5.5
+        ctrl_s.est_lag_s = 0.068
+        cam_hist = [(2.000, 0.0)]
+        cam_true = 0.0
+        target_deg = 5.0
+        for i in range(1, 30):
+            t_cap = 2.000 + i * (1.0 / 60.0)
+            t_sent = t_cap + 0.005
+            vis_cam = 0.0
+            for ts, c in cam_hist:
+                if t_cap - ts >= 0.018:
+                    vis_cam = c
+            err_deg = target_deg - vis_cam
+            ox, _ = ctrl_s.angle_to_pixel_offset(err_deg, 0.0)
+            out_s = ctrl_s.process(208.0 + ox, 208.0, 9, timestamp=t_cap, sent_time=t_sent, active=True)
+            cam_true += out_s.move_x / ctrl_s._counts_per_deg_x
+            cam_hist.append((t_sent, cam_true))
+        self.assertLess(ctrl_s.eff_gain_scale, 4.5)
+        self.assertLess(ctrl_s.est_lag_s, 0.055)
+        self.assertLess(abs(target_deg - cam_true), 0.35)
+
+    def test_auto_aim_always_lock_safety_pauses_on_own_window_and_never_fires(self):
+        from logic.config_watcher import cfg
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+        saved = {
+            k: sys.modules.get(k)
+            for k in ("logic.visual", "logic.shooting", "logic.platform", "logic.ghub", "logic.mouse", "logic.hotkeys_watcher", "logic.frame_parser")
+        }
+        orig_vals = (
+            cfg.mouse_auto_aim,
+            cfg.aim_always_lock_track,
+            cfg.hotkey_targeting,
+            list(getattr(cfg, "hotkey_targeting_list", [])),
+            cfg.hotkey_lock_track,
+            list(getattr(cfg, "hotkey_lock_track_list", [])),
+            cfg.auto_shoot,
+            cfg.triggerbot,
+            cfg.force_click,
+            cfg.mouse_ghub,
+            cfg.makcu_move,
+            cfg.arduino_move,
+            cfg.mouse_rzr,
+            cfg.show_window,
+            cfg.show_overlay,
+        )
+        try:
+            moves = []
+            pressed_mouse_buttons = []
+            fake_visual = ModuleType("logic.visual")
+            fake_visual.visuals = SimpleNamespace(
+                draw_target_line=lambda *a, **k: None,
+                draw_predicted_position=lambda *a, **k: None,
+                draw_history_point_add_point=lambda *a, **k: None,
+                draw_bScope=lambda *a, **k: None,
+                clear=lambda *a, **k: None,
+            )
+            fake_platform = ModuleType("logic.platform")
+            fake_platform.IS_WINDOWS = False
+            fake_platform.input_backend = SimpleNamespace(
+                mode="win32",
+                last_dispatch_info={"backend": "win32_mouse_event"},
+                move_mouse=lambda dx, dy: moves.append((int(dx), int(dy))) or True,
+                mouse_down=lambda btn=1: pressed_mouse_buttons.append(btn) or True,
+                mouse_up=lambda btn=1: True,
+                is_pressed=lambda _k: False,
+            )
+            sys.modules["logic.visual"] = fake_visual
+            sys.modules["logic.platform"] = fake_platform
+            sys.modules.pop("logic.shooting", None)
+            sys.modules.pop("logic.mouse", None)
+
+            cfg.mouse_auto_aim = True
+            cfg.aim_always_lock_track = True
+            cfg.hotkey_targeting = "None"
+            cfg.hotkey_targeting_list = []
+            cfg.hotkey_lock_track = "None"
+            cfg.hotkey_lock_track_list = []
+            cfg.auto_shoot = False
+            cfg.triggerbot = False
+            cfg.force_click = False
+            cfg.mouse_ghub = False
+            cfg.makcu_move = False
+            cfg.arduino_move = False
+            cfg.mouse_rzr = False
+            cfg.show_window = False
+            cfg.show_overlay = False
+
+            import logic.shooting as shooting_mod
+            shoot_inst = shooting_mod.shooting
+            sys.modules["logic.shooting"] = shooting_mod
+
+            import logic.mouse as mouse_mod
+            with (
+                patch.object(mouse_mod, "detect_foreground_game", return_value="ow2"),
+                patch.object(mouse_mod, "detect_foreground_game_state", return_value=("ow2", False)),
+            ):
+                m = mouse_mod.MouseThread()
+                m._last_game_poll = 0.0
+                m.poll_game_profile(force=True)
+                self.assertTrue(m.is_aim_active())
+                self.assertTrue(m.is_lock_track_active())
+
+                # Target on crosshair -> auto-aim moves cursor, but shooting MUST stay silent when auto_shoot/triggerbot are False!
+                moves.clear()
+                m.process_data({
+                    "x": m.center_x + 40.0, "y": m.center_y,
+                    "box_x": m.center_x, "box_y": m.center_y,
+                    "w": 60.0, "h": 120.0, "cls": 0, "track_id": 1, "timestamp": 10.0,
+                })
+                shoot_inst.shoot(True, False)
+                self.assertTrue(len(moves) > 0)
+                self.assertFalse(shoot_inst.button_pressed)
+                self.assertEqual(pressed_mouse_buttons, [])
+
+            # Focusing our own debug/UI window MUST pause hotkey-free auto-lock cleanly.
+            with patch.object(mouse_mod, "detect_foreground_game_state", return_value=(None, True)):
+                m._last_game_poll = 0.0
+                m.poll_game_profile(force=True)
+                self.assertFalse(m.is_aim_active())
+                self.assertFalse(m.is_lock_track_active())
+                moves.clear()
+                self.assertFalse(m.move_mouse(20, 0, False))
+                self.assertEqual(moves, [])
+            shoot_inst.stop()
+        finally:
+            (
+                cfg.mouse_auto_aim,
+                cfg.aim_always_lock_track,
+                cfg.hotkey_targeting,
+                cfg.hotkey_targeting_list,
+                cfg.hotkey_lock_track,
+                cfg.hotkey_lock_track_list,
+                cfg.auto_shoot,
+                cfg.triggerbot,
+                cfg.force_click,
+                cfg.mouse_ghub,
+                cfg.makcu_move,
+                cfg.arduino_move,
+                cfg.mouse_rzr,
+                cfg.show_window,
+                cfg.show_overlay,
+            ) = orig_vals
+            for k in ("logic.shooting", "logic.mouse"):
+                sys.modules.pop(k, None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+    def test_session_diag_auto_only_mode_skips_idle_shots_and_tags_reversals(self):
+        import json
+        from logic.session_diag import SessionDiagRecorder
+        from logic.config_watcher import cfg
+
+        with tempfile.TemporaryDirectory() as td:
+            rec = SessionDiagRecorder()
+            fake_cfg = SimpleNamespace(
+                detection_window_width=416,
+                detection_window_height=416,
+                circle_capture=False,
+                mouse_auto_aim=True,
+                aim_always_lock_track=True,
+            )
+            fake_mouse = SimpleNamespace(
+                center_x=208.0,
+                center_y=208.0,
+                detected_game="ow2",
+                controller=None,
+                ghub=None,
+                makcu=None,
+                _monitor_size=(1920, 1080),
+                _capture_size=(416, 416),
+                get_lock_track_key_state=lambda: False,
+            )
+            fake_sel = SimpleNamespace(_hold_lock=None, last_track_id=None, sticky_hits=0)
+            run_dir = rec.enable(base_dir=td, cfg=fake_cfg, capture=None, mouse=fake_mouse, max_shots=20)
+            img = np.zeros((416, 416, 3), dtype=np.uint8)
+            empty_res = SimpleNamespace(
+                target=None, boxes_xyxy=np.zeros((0, 4)), classes=np.zeros((0,)), confidences=np.zeros((0,)),
+                track_ids=[], suppressed_boxes=np.zeros((0, 4)), suppressed_reasons=[],
+            )
+            try:
+                # 1. Empty idle frames before seeing any enemy -> must NOT open a segment or save shots.
+                rec.record_frame(
+                    now=1.0, cfg=fake_cfg, mouse=fake_mouse, selector=fake_sel,
+                    raw_boxes_xyxy=np.zeros((0, 4)), raw_classes=np.zeros((0,)), raw_confidences=np.zeros((0,)),
+                    result=empty_res, raw_image=img, aim_active=True, strict_lock=True, shooting_state=False,
+                    cam_shift_px=(0.0, 0.0), aim_output=None,
+                )
+                self.assertEqual(rec._seg_seq, 0)
+
+                # 2. Enemy on right (dx_px=+100) + reversal move_x=-3 -> starts seg_1 and tags reverse shot.
+                tgt = SimpleNamespace(cls=0, track_id=1, lock_id=1, aim_part="head", x=308.0, y=208.0, box_x=308.0, box_y=208.0, w=30.0, h=60.0)
+                res_hit = SimpleNamespace(
+                    target=tgt,
+                    boxes_xyxy=np.array([[293.0, 178.0, 323.0, 238.0]], dtype=np.float32),
+                    classes=np.array([0], dtype=np.int64),
+                    confidences=np.array([0.9], dtype=np.float32),
+                    track_ids=[1],
+                    suppressed_boxes=np.zeros((0, 4)),
+                    suppressed_reasons=[],
+                )
+                ao_rev = SimpleNamespace(
+                    move_x=-3, move_y=0, predicted_x=308.0, predicted_y=208.0,
+                    error_x_deg=5.0, error_y_deg=0.0, error_x_counts=100.0, error_y_counts=0.0,
+                    velocity_x_deg_s=0.0, velocity_y_deg_s=0.0, gain=0.8, horizon_ms=0.0, dt_ms=16.0, target_changed=False,
+                )
+                rec.record_frame(
+                    now=1.016, cfg=fake_cfg, mouse=fake_mouse, selector=fake_sel,
+                    raw_boxes_xyxy=res_hit.boxes_xyxy, raw_classes=res_hit.classes, raw_confidences=res_hit.confidences,
+                    result=res_hit, raw_image=img, aim_active=True, strict_lock=True, shooting_state=False,
+                    cam_shift_px=(0.0, 0.0), aim_output=ao_rev,
+                )
+                for step in range(3):
+                    rec.record_frame(
+                        now=1.032 + step * 0.05, cfg=fake_cfg, mouse=fake_mouse, selector=fake_sel,
+                        raw_boxes_xyxy=res_hit.boxes_xyxy, raw_classes=res_hit.classes, raw_confidences=res_hit.confidences,
+                        result=res_hit, raw_image=img, aim_active=True, strict_lock=True, shooting_state=False,
+                        cam_shift_px=(0.0, 0.0), aim_output=ao_rev,
+                    )
+            finally:
+                rec.stop(timeout=2.0)
+
+            summary = (run_dir / "summary.txt").read_text(encoding="utf-8")
+            self.assertIn("rev=", summary)
+            frames = [p.name for p in (run_dir / "frames").glob("*.jpg")]
+            self.assertTrue(any("_rev.jpg" in name for name in frames), frames)
+        self.assertTrue(hasattr(cfg, "aim_always_lock_track"))
+
+    def test_ow2_red_skin_ally_overhead_nameplate_and_low_conf_hud_portrait_suppression(self):
+        from logic.team_filter import filter_ally_and_viewmodel_with_reasons
+        from logic.pipeline import AimPipeline
+
+        img = np.full((416, 416, 3), 30, dtype=np.uint8)
+        # 0: Teammate Lifeweaver in red Lunar costume (red outline trim inside body edges),
+        #    with bright cyan teammate nameplate & chevron elevated ~0.45*bh above body y1=260.
+        img[265:380, 40:45] = (20, 20, 235)
+        img[265:380, 155:160] = (20, 20, 235)
+        img[196:212, 65:135] = (245, 200, 20)  # Cyan overhead teammate bar/nameplate at y1-0.46*bh
+
+        # 1: 2D grey/white teammate avatar UI icon on a wall (isolated head, low conf=0.33, no enemy pixels).
+        img[110:142, 290:322] = (180, 180, 180)
+        img[108:112, 295:317] = (235, 235, 235)
+
+        # 2: Real peeking enemy head with crisp red outline at low-mid conf=0.38 -> must STAY KEPT!
+        img[120:140, 210:214] = (20, 20, 240)
+        img[120:140, 226:230] = (20, 20, 240)
+        img[108:114, 210:230] = (20, 20, 240)
+
+        boxes = [
+            [40.0, 260.0, 160.0, 390.0],   # 0: Red-costume ally body
+            [290.0, 110.0, 322.0, 142.0],  # 1: 2D HUD portrait (conf=0.33)
+            [210.0, 120.0, 230.0, 140.0],  # 2: Real red-outlined peeking enemy head (conf=0.38)
+        ]
+        classes = [0, 1, 1]
+        confs = [0.43, 0.33, 0.38]
+
+        reasons = filter_ally_and_viewmodel_with_reasons(
+            boxes, classes, img, mode="ow2_enemy_red", filter_viewmodel=False, confidences=confs
+        )
+        self.assertEqual(reasons.get(0), "ally")
+        self.assertEqual(reasons.get(1), "hud_icon")
+        self.assertNotIn(2, reasons)
+
+        # End-to-end pipeline wires confidences through cleanly.
+        pipe = AimPipeline()
+        cfg_ow = SimpleNamespace(
+            disable_headshot=False, hideout_targets=False, body_y_offset=0.24,
+            AI_conf=0.2, aim_visibility_mode="off", aim_visibility_iou=0.15,
+            aim_tracker_required=False, aim_track_max_gap_ms=150.0,
+            mouse_lock_target=False, aim_head_hold_ms=180.0, disable_tracker=False,
+            aim_game_profile="ow2", aim_team_filter="auto", aim_filter_viewmodel=False,
+            aim_ignore_ally_occluded=True,
+        )
+        res = pipe.process_detections(
+            boxes[:2], [0, 1], [0.43, 0.33], 1.0, cfg_ow, 208.0, 208.0, 416, 416,
+            image_bgr=img, detected_game="ow2",
+        )
+        self.assertIsNone(res.target)
+        self.assertEqual(set(res.suppressed_reasons), {"ally", "hud_icon"})
+
+    def test_ow2_high_lock_strength_2frame_lag_jitter_calm_and_no_gain_self_destruct(self):
+        # 1. Static hold under 29ms OW2 delay + +/-2.5px YOLO noise at MAX GLUE (1.00) must stay calm
+        #    without self-sustaining screen-shaking limit cycles.
+        p = AimParameters(
+            mode="angular",
+            yaw_deg_per_count=0.0066,
+            sensitivity=10.0,
+            horizontal_fov_deg=103.0,
+            monitor_width=2560,
+            monitor_height=1440,
+            capture_width=416,
+            capture_height=416,
+            smoothing=0.65,
+            max_counts_per_frame=72.0,
+            max_target_speed_deg_s=140.0,
+            input_lag_ms=8.0,
+            lock_strength=1.00,
+        )
+        rng = np.random.default_rng(7)
+        ctrl = AimController(p)
+        cam_hist = [(0.0, 0.0)]
+        cam_true = 0.0
+        late_errs = []
+        late_mvs = []
+        for f in range(45):
+            t_cap = f / 60.0 + float(rng.uniform(-0.0015, 0.0015))
+            t_sent = t_cap + 0.007
+            t_hit = t_sent + 0.022
+            vis_cam = 0.0
+            for ts, c in cam_hist:
+                if t_cap >= ts:
+                    vis_cam = c
+            err = 6.0 - vis_cam
+            ox, _ = ctrl.angle_to_pixel_offset(err, 0.0)
+            out = ctrl.process(208.0 + ox + float(rng.normal(0.0, 2.5)), 208.0, 1, timestamp=t_cap, sent_time=t_sent, active=True)
+            cam_true += out.move_x / ctrl._counts_per_deg_x
+            cam_hist.append((t_hit, cam_true))
+            if f >= 12:
+                late_errs.append(abs(err))
+                late_mvs.append(abs(out.move_x))
+        self.assertLess(max(late_errs), 0.55)
+        self.assertLess(max(late_mvs), 15)
+
+        # 2. Valid calibrated eff_gain_scale=3.4 at normal 10ms lag must NOT self-destruct down during gentle strafe.
+        ctrl_cal = AimController(AimParameters(**{**p.__dict__, "sensitivity": 3.0}))
+        ctrl_cal.eff_gain_scale = 3.4
+        ctrl_cal.est_lag_s = 0.010
+        out_init = ctrl_cal.process(260.0, 208.0, 2, timestamp=1.000, sent_time=1.005, active=True)
+        cam_true2 = (out_init.move_x / ctrl_cal._counts_per_deg_x) * 3.4
+        cam_hist2 = [(1.000, 0.0), (1.005, cam_true2)]
+        for i in range(1, 35):
+            t_cap = 1.000 + i * (1.0 / 60.0)
+            t_sent = t_cap + 0.004
+            vis_cam = 0.0
+            for ts, c in cam_hist2:
+                if t_cap - ts >= 0.010:
+                    vis_cam = c
+            # Target walks slowly right with true 3.4x ratio
+            tx = 3.0 + 3.0 * (i / 60.0)
+            ox, _ = ctrl_cal.angle_to_pixel_offset(tx - vis_cam, 0.0)
+            out2 = ctrl_cal.process(208.0 + ox, 208.0, 2, timestamp=t_cap, sent_time=t_sent, active=True)
+            cam_true2 += (out2.move_x / ctrl_cal._counts_per_deg_x) * 3.4
+            cam_hist2.append((t_sent, cam_true2))
+        self.assertGreaterEqual(ctrl_cal.eff_gain_scale, 2.7)
+
+    def test_non_game_launcher_pauses_hotkey_free_auto_aim(self):
+        from logic.game_profiles import is_non_game_window
+        from logic.config_watcher import cfg
+
+        self.assertTrue(is_non_game_window("", r"C:\Program Files (x86)\Battle.net\Battle.net.exe"))
+        self.assertTrue(is_non_game_window("", r"C:\Windows\explorer.exe"))
+        self.assertFalse(is_non_game_window("", r"C:\Games\Overwatch\Overwatch.exe"))
+
+        saved = {
+            k: sys.modules.get(k)
+            for k in ("logic.visual", "logic.shooting", "logic.platform", "logic.ghub", "logic.mouse")
+        }
+        orig_auto = cfg.mouse_auto_aim
+        orig_profile = cfg.aim_game_profile
+        try:
+            moves = []
+            pressed = set()
+            fake_visual = ModuleType("logic.visual")
+            fake_visual.visuals = SimpleNamespace(
+                draw_target_line=lambda *a, **k: None,
+                draw_predicted_position=lambda *a, **k: None,
+                draw_history_point_add_point=lambda *a, **k: None,
+                draw_bScope=lambda *a, **k: None,
+                clear=lambda *a, **k: None,
+            )
+            fake_shooting = ModuleType("logic.shooting")
+            fake_shooting.shooting = SimpleNamespace(submit=lambda *a, **k: None, stop=lambda *a, **k: None)
+            fake_platform = ModuleType("logic.platform")
+            fake_platform.IS_WINDOWS = False
+            fake_platform.input_backend = SimpleNamespace(
+                mode="win32",
+                last_dispatch_info={"backend": "win32_mouse_event"},
+                move_mouse=lambda dx, dy: moves.append((int(dx), int(dy))) or True,
+                is_pressed=lambda k: k in pressed,
+            )
+            sys.modules["logic.visual"] = fake_visual
+            sys.modules["logic.shooting"] = fake_shooting
+            sys.modules["logic.platform"] = fake_platform
+            sys.modules.pop("logic.mouse", None)
+
+            cfg.mouse_auto_aim = True
+            cfg.aim_game_profile = "auto"
+
+            import logic.mouse as mouse_mod
+            with (
+                patch.object(mouse_mod, "detect_foreground_game", return_value=None),
+                patch.object(mouse_mod, "detect_foreground_game_state", return_value=(None, False)),
+                patch.object(mouse_mod, "is_foreground_non_game", return_value=True),
+            ):
+                m = mouse_mod.MouseThread()
+                m._last_game_poll = 0.0
+                m.poll_game_profile(force=True)
+                self.assertFalse(m.is_aim_active())
+                self.assertFalse(m.is_lock_track_active())
+                self.assertFalse(m.move_mouse(25, 0, False))
+                self.assertEqual(moves, [])
+        finally:
+            cfg.mouse_auto_aim = orig_auto
+            cfg.aim_game_profile = orig_profile
+            sys.modules.pop("logic.mouse", None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+
+class TestMultiEnemyLockAndHotkeyRecorder(unittest.TestCase):
+    def test_strict_hold_alias_collision_and_tracker_swap_no_ping_pong(self):
+        from logic.tracking import SimpleTracker
+
+        # 1. Alias collision / tracker swap regression:
+        # Frame 1: Locked onto Enemy A (body_tid=92, head_tid=91) near y=240; Enemy B at y=65 is forbidden.
+        sel = TargetSelector(SelectorConfig(
+            center_x=208.0, center_y=208.0, capture_width=416, capture_height=416,
+            hold_release_ms=240.0, lock_strength=1.00,
+        ))
+        a_body1 = Candidate(0, x=210.0, y=245.0, w=80.0, h=140.0, cls=0, confidence=0.70, track_id=92, xyxy=(170, 175, 250, 315))
+        a_head1 = Candidate(1, x=210.0, y=200.0, w=32.0, h=32.0, cls=1, confidence=0.75, track_id=91, xyxy=(194, 184, 226, 216))
+        b_body1 = Candidate(2, x=215.0, y=65.0, w=70.0, h=120.0, cls=0, confidence=0.60, track_id=93, xyxy=(180, 5, 250, 125))
+        pick1 = sel.select([a_body1, a_head1, b_body1], now=1.000, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(pick1)
+        lock_id = pick1.lock_id
+
+        # Frame 2: Tracker swapped old body_tid=92 up onto Enemy B (y=65)! Real Enemy A got tid=94 + head=91.
+        # Strict hold MUST stay on Enemy A (tid=94, y~200), purge old 92 from alias_ids into forbidden,
+        # and NEVER ping-pong to Enemy B if Enemy A flickers out on Frame 3.
+        a_body2 = Candidate(0, x=202.0, y=245.0, w=80.0, h=140.0, cls=0, confidence=0.72, track_id=94, xyxy=(162, 175, 242, 315))
+        a_head2 = Candidate(1, x=202.0, y=200.0, w=32.0, h=32.0, cls=1, confidence=0.76, track_id=91, xyxy=(186, 184, 218, 216))
+        b_swapped = Candidate(2, x=215.0, y=65.0, w=70.0, h=120.0, cls=0, confidence=0.66, track_id=92, xyxy=(180, 5, 250, 125))
+        pick2 = sel.select([a_body2, a_head2, b_swapped], now=1.016, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(pick2)
+        self.assertEqual(pick2.lock_id, lock_id)
+        self.assertEqual(pick2.track_id, 94)
+        self.assertGreater(pick2.y, 170.0)
+        self.assertIn(92, sel._hold_lock.forbidden_track_ids)
+
+        # Frame 3: Real Enemy A (94/91) drops for 1 frame leaving ONLY hijacked b_swapped (tid=92) -> MUST hold None!
+        self.assertIsNone(sel.select([b_swapped], now=1.032, aim_active=True, strict_lock=True))
+
+        # 2. Tracker cam_comp distance sanity guard: a distant enemy 280px away must NOT steal TID on 50px camera move.
+        tr = SimpleTracker()
+        ids1 = tr.update(np.array([[220.0, 160.0, 260.0, 240.0]], dtype=np.float32), [0], [0.9], 1.000)
+        ids2 = tr.update(
+            np.array([[10.0, 160.0, 50.0, 240.0]], dtype=np.float32),
+            [0],
+            [0.9],
+            1.016,
+            cam_shift_px=(40.0, 0.0),
+        )
+        self.assertNotEqual(ids2[0], ids1[0])
+
+    def test_missing_target_does_not_blacklist_new_distant_enemy_and_suppresses_mercy_revive(self):
+        from logic.team_filter import filter_ally_and_viewmodel_with_reasons
+
+        # 1. Brand-new enemy entering far left while locked right-edge enemy A vanished must NOT be blacklisted.
+        sel = TargetSelector(SelectorConfig(
+            center_x=208.0, center_y=208.0, capture_width=416, capture_height=416,
+            hold_release_ms=200.0,
+        ))
+        a = Candidate(0, x=230.0, y=195.0, w=36.0, h=80.0, cls=0, confidence=0.80, track_id=65, xyxy=(212, 155, 248, 235))
+        b = Candidate(1, x=130.0, y=220.0, w=36.0, h=80.0, cls=0, confidence=0.80, track_id=63, xyxy=(112, 180, 148, 260))
+        self.assertEqual(sel.select([a, b], now=1.000, aim_active=True, strict_lock=True).track_id, 65)
+
+        c_new_far = Candidate(0, x=30.0, y=240.0, w=38.0, h=85.0, cls=0, confidence=0.75, track_id=81, xyxy=(11, 198, 49, 282))
+        self.assertIsNone(sel.select([c_new_far], now=1.080, aim_active=True, strict_lock=True))
+        self.assertNotIn(81, sel._hold_lock.forbidden_track_ids)
+
+        # Past hold_release_ms, c_new_far acquires immediately.
+        picked = sel.select([c_new_far], now=1.240, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(picked)
+        self.assertEqual(picked.track_id, 81)
+
+        # 2. OW2 circular white Mercy revive soul badge (conf=0.23, zero red outline) suppressed as hud_icon,
+        #    while real dim red-outlined peeking enemy (conf=0.24) stays kept.
+        img = np.full((320, 320, 3), 40, dtype=np.uint8)
+        # Badge box [40, 40, 80, 80] with thick bright white circular border.
+        img[40:46, 40:80] = (235, 235, 235)
+        img[74:80, 40:80] = (235, 235, 235)
+        img[40:80, 40:46] = (235, 235, 235)
+        img[40:80, 74:80] = (235, 235, 235)
+        # Real enemy box [180, 120, 220, 210] with vivid red edge outline.
+        img[122:208, 181:185] = (20, 20, 240)
+        img[122:208, 215:219] = (20, 20, 240)
+        reasons = filter_ally_and_viewmodel_with_reasons(
+            [[40.0, 40.0, 80.0, 80.0], [180.0, 120.0, 220.0, 210.0]],
+            [0, 0],
+            img,
+            mode="ow2_enemy_red",
+            filter_viewmodel=False,
+            confidences=[0.23, 0.24],
+        )
+        self.assertEqual(reasons.get(0), "hud_icon")
+        self.assertNotIn(1, reasons)
+
+    def test_hotkey_recorder_side_button_capture_save_and_ow2_15_sens_mapping(self):
+        import shutil
+        from logic.buttons import Buttons
+        from logic.hotkey_recorder import record_hotkey_once, save_hotkey_to_config
+        from logic.aim_profile import effective_values
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+
+        # 1. Recorder ignores initial held Enter(13), captures mouse forward side button VK=6 -> X2MouseButton.
+        seq = iter([
+            set(),      # Enter settled
+            set(),
+            set(),
+            {0x06},     # Mouse side forward button pressed (X2MouseButton)
+        ])
+        state = {"down": {13}, "t": 0.0}
+
+        def fake_state(vk: int) -> bool:
+            return vk in state["down"]
+
+        def fake_sleep(dt: float) -> None:
+            state["t"] += dt
+            try:
+                state["down"] = next(seq)
+            except StopIteration:
+                pass
+
+        captured = record_hotkey_once(
+            timeout_s=5.0,
+            key_state_fn=fake_state,
+            sleep_fn=fake_sleep,
+            clock_fn=lambda: state["t"],
+        )
+        self.assertEqual(captured, "X2MouseButton")
+
+        # Arbitrary unknown VK code resolves cleanly via VK_0xXX fallback & works in Buttons.get_key_code().
+        self.assertEqual(Buttons.name_from_vk(0xE8), "VK_0xE8")
+        self.assertEqual(Buttons.get_key_code("VK_0xE8"), 0xE8)
+        self.assertEqual(Buttons.get_key_code("F15"), 126)
+
+        # Save to isolated temp copy of config.ini and reload.
+        with tempfile.TemporaryDirectory() as td:
+            tmp_cfg = pathlib.Path(td) / "config.ini"
+            shutil.copy(root / "config.ini", tmp_cfg)
+            save_hotkey_to_config("hotkey_lock_track", captured, config_path=tmp_cfg, disable_auto_aim=True)
+            reloaded = Config(path=tmp_cfg, window_names_path=root / "window_names.txt")
+            self.assertFalse(reloaded.mouse_auto_aim)
+            self.assertEqual(reloaded.hotkey_lock_track, "X2MouseButton")
+            self.assertEqual(reloaded.hotkey_lock_track_list, ["X2MouseButton"])
+
+            # Verify live OW2 15% sensitivity mapping produces exact 1 / (0.0066 * 15) = 10.101 counts/deg.
+            params_ow2 = build_parameters(reloaded, 2560, 1440, detected_game="ow2", capture_width=416, capture_height=416)
+            eff = effective_values(params_ow2)
+            self.assertAlmostEqual(params_ow2.sensitivity, 15.0)
+            self.assertAlmostEqual(params_ow2.yaw_deg_per_count, 0.0066)
+            self.assertAlmostEqual(eff["counts_per_deg_x"], 1.0 / (0.0066 * 15.0), places=4)
+
+    def test_makcu_com5_115200_config_stays_at_115200_and_cli_respects_config(self):
+        from logic.makcu import MakcuConfig, MakcuMouse, MAKCU_FALLBACK_BAUD, resolve_cli_makcu_config
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+        c_real = Config(path=root / "config.ini", window_names_path=root / "window_names.txt")
+        self.assertTrue(c_real.makcu_move)
+        self.assertTrue(c_real.makcu_shoot)
+        self.assertFalse(c_real.mouse_ghub)
+        self.assertEqual(c_real.makcu_port, "COM5")
+        self.assertEqual(int(c_real.makcu_baudrate), 115200)
+
+        cli_cfg = resolve_cli_makcu_config(cfg_obj=c_real)
+        self.assertEqual(cli_cfg.port, "COM5")
+        self.assertEqual(cli_cfg.baudrate, 115200)
+        self.assertTrue(cli_cfg.bit16_move)
+
+        cli_override = resolve_cli_makcu_config(cfg_obj=c_real, port="COM7", baudrate=4000000, no_auto_baud=True)
+        self.assertEqual(cli_override.port, "COM7")
+        self.assertEqual(cli_override.baudrate, 4000000)
+        self.assertFalse(cli_override.auto_baud)
+
+        # Explicitly configuring baudrate=115200 on COM5 stays cleanly at 115200 without attempting 4M upgrade.
+        from test_aim_suite import _FakeSerial
+        holder = []
+        dev = MakcuMouse(
+            MakcuConfig(port="COM5", baudrate=MAKCU_FALLBACK_BAUD, auto_baud=True),
+            serial_factory=lambda **kw: (holder.append(_FakeSerial(mode="v4_115200", **kw)) or holder[-1]),
+            auto_connect=True,
+        )
+        self.assertTrue(dev.is_connected)
+        self.assertEqual(dev.connected_port, "COM5")
+        self.assertEqual(dev.active_baudrate, 115200)
+        self.assertFalse(any(b"km.baud(4000000)" in p for _, p in holder[-1].sent))
+        dev.close()
+
+    def test_makcu_query_button_and_uipi_hardware_fallback_activates_lock(self):
+        from logic.makcu import MakcuConfig, MakcuMouse, MAKCU_FALLBACK_BAUD
+        from test_aim_suite import _FakeSerial
+
+        class _ButtonSerial(_FakeSerial):
+            def __init__(self, button_states=None, **kw):
+                super().__init__(**kw)
+                self.button_states = dict(button_states or {})
+
+            def write(self, data: bytes) -> int:
+                text = data.decode("ascii", errors="ignore").strip()
+                if text in {"km.left()", "km.right()", "km.middle()", "km.ms1()", "km.ms2()"}:
+                    self.sent.append((self.baudrate, bytes(data)))
+                    val = 1 if self.button_states.get(text, False) else 0
+                    self._rx.extend(f"{text}\n{val}\r\n>>> ".encode("ascii"))
+                    return len(data)
+                return super().write(data)
+
+        ser = _ButtonSerial(
+            port="COM5",
+            baudrate=MAKCU_FALLBACK_BAUD,
+            mode="v4_115200",
+            button_states={"km.ms2()": True, "km.ms1()": False},
+        )
+        dev = MakcuMouse(
+            MakcuConfig(port="COM5", baudrate=MAKCU_FALLBACK_BAUD, auto_baud=False),
+            serial_factory=lambda **kw: ser,
+            auto_connect=True,
+        )
+        self.assertTrue(dev.query_button("X2MouseButton"))
+        self.assertFalse(dev.query_button("X1MouseButton"))
+        self.assertIsNone(dev.query_button("CapsLock"))
+
+        saved = {k: sys.modules.get(k) for k in ("logic.visual", "logic.shooting", "logic.platform", "logic.ghub", "logic.mouse")}
+        try:
+            fake_visual_mod = ModuleType("logic.visual")
+            fake_visual_mod.visuals = SimpleNamespace(
+                draw_target_line=lambda *a, **k: None,
+                draw_predicted_position=lambda *a, **k: None,
+                draw_history_point_add_point=lambda *a, **k: None,
+                draw_bScope=lambda *a, **k: None,
+            )
+            fake_shooting_mod = ModuleType("logic.shooting")
+            fake_shooting_mod.shooting = SimpleNamespace(submit=lambda *a, **k: None)
+            fake_platform_mod = ModuleType("logic.platform")
+            fake_platform_mod.input_backend = SimpleNamespace(
+                move_mouse=lambda *a, **k: False,
+                is_pressed=lambda *a, **k: False,  # Simulates Win32 GetAsyncKeyState blocked by UIPI
+            )
+            sys.modules["logic.visual"] = fake_visual_mod
+            sys.modules["logic.shooting"] = fake_shooting_mod
+            sys.modules["logic.platform"] = fake_platform_mod
+            sys.modules.pop("logic.mouse", None)
+
+            import logic.mouse as mouse_mod
+            from logic.config_watcher import cfg
+
+            orig = (
+                cfg.makcu_move, cfg.mouse_ghub, cfg.arduino_move, cfg.mouse_rzr,
+                cfg.mouse_auto_aim, cfg.hotkey_lock_track, list(getattr(cfg, "hotkey_lock_track_list", [])),
+                cfg.hotkey_targeting, list(getattr(cfg, "hotkey_targeting_list", [])),
+            )
+            try:
+                cfg.makcu_move = True
+                cfg.mouse_ghub = False
+                cfg.arduino_move = False
+                cfg.mouse_rzr = False
+                cfg.mouse_auto_aim = False
+                cfg.hotkey_lock_track = "X2MouseButton"
+                cfg.hotkey_lock_track_list = ["X2MouseButton"]
+                cfg.hotkey_targeting = "None"
+                cfg.hotkey_targeting_list = []
+
+                m = mouse_mod.MouseThread()
+                m.makcu = dev
+                m._detected_game = "ow2"
+                m._foreground_is_elevated = True
+                ser.sent.clear()
+
+                from unittest.mock import patch
+                with patch.object(mouse_mod, "detect_foreground_game_state", return_value=("ow2", False)), \
+                     patch.object(mouse_mod, "_is_foreground_process_elevated", return_value=True):
+                    self.assertTrue(m.get_lock_track_key_state())
+                    self.assertTrue(m.is_lock_track_active())
+                    self.assertTrue(m.is_aim_active())
+
+                    out = m.process_data({
+                        "x": m.center_x + 40.0, "y": m.center_y,
+                        "box_x": m.center_x + 40.0, "box_y": m.center_y,
+                        "w": 36.0, "h": 60.0, "cls": 0, "track_id": 9, "timestamp": 30.0,
+                    })
+                    self.assertGreater(out.move_x, 0)
+                    self.assertTrue(any(p.startswith(b"km.move(") for _, p in ser.sent))
+            finally:
+                (
+                    cfg.makcu_move, cfg.mouse_ghub, cfg.arduino_move, cfg.mouse_rzr,
+                    cfg.mouse_auto_aim, cfg.hotkey_lock_track, cfg.hotkey_lock_track_list,
+                    cfg.hotkey_targeting, cfg.hotkey_targeting_list,
+                ) = orig
+        finally:
+            dev.close()
+            sys.modules.pop("logic.mouse", None)
             for k, v in saved.items():
                 if v is None:
                     sys.modules.pop(k, None)

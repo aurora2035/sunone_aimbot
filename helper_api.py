@@ -67,7 +67,7 @@ FIELD_MAP: dict[str, tuple[str, str, str, Any]] = {
     "mouse_min_speed_multiplier": ("Mouse", "mouse_min_speed_multiplier", "float", 1.0),
     "mouse_max_speed_multiplier": ("Mouse", "mouse_max_speed_multiplier", "float", 1.5),
     "mouse_lock_target": ("Mouse", "mouse_lock_target", "bool", False),
-    "mouse_auto_aim": ("Mouse", "mouse_auto_aim", "bool", False),
+    "mouse_auto_aim": ("Mouse", "mouse_auto_aim", "bool", True),
     "mouse_ghub": ("Mouse", "mouse_ghub", "bool", False),
     "mouse_rzr": ("Mouse", "mouse_rzr", "bool", False),
     "auto_shoot": ("Shooting", "auto_shoot", "bool", False),
@@ -130,6 +130,12 @@ class ConfigUpdateRequest(BaseModel):
 class ConfigFieldUpdateRequest(BaseModel):
     key: str
     value: Any = None
+
+
+class HotkeyRecordRequest(BaseModel):
+    field: str = "hotkey_lock_track"
+    timeout_s: float = 12.0
+    disable_auto_aim: bool = True
 
 
 class ExportRequest(BaseModel):
@@ -387,16 +393,16 @@ def _set_capture_method(parser: configparser.ConfigParser, value: Any) -> None:
 
 def _set_hotkey_targeting(parser: configparser.ConfigParser, value: Any) -> None:
     if isinstance(value, list):
-        _set_value(parser, "Hotkeys", "hotkey_targeting", ",".join(str(item) for item in value))
+        _set_value(parser, "Hotkeys", "hotkey_targeting", ",".join(str(item) for item in value) or "None")
     else:
-        _set_value(parser, "Hotkeys", "hotkey_targeting", str(value))
+        _set_value(parser, "Hotkeys", "hotkey_targeting", str(value) or "None")
 
 
 def _set_hotkey_lock_track(parser: configparser.ConfigParser, value: Any) -> None:
     if isinstance(value, list):
-        _set_value(parser, "Hotkeys", "hotkey_lock_track", ",".join(str(item) for item in value))
+        _set_value(parser, "Hotkeys", "hotkey_lock_track", ",".join(str(item) for item in value) or "None")
     else:
-        _set_value(parser, "Hotkeys", "hotkey_lock_track", str(value))
+        _set_value(parser, "Hotkeys", "hotkey_lock_track", str(value) or "None")
 
 
 def _set_hotkey_lock_strength(parser: configparser.ConfigParser, value: Any) -> None:
@@ -420,9 +426,17 @@ def _snapshot_config() -> dict[str, Any]:
         config["capture_method"] = "bettercam"
 
     raw_targeting = parser.get("Hotkeys", "hotkey_targeting", fallback="")
-    config["hotkey_targeting"] = [item.strip() for item in raw_targeting.split(",") if item.strip()]
-    raw_lock_track = parser.get("Hotkeys", "hotkey_lock_track", fallback="CapsLock")
-    config["hotkey_lock_track"] = [item.strip() for item in raw_lock_track.split(",") if item.strip()]
+    config["hotkey_targeting"] = [
+        item.strip()
+        for item in raw_targeting.split(",")
+        if item.strip() and item.strip().lower() != "none"
+    ]
+    raw_lock_track = parser.get("Hotkeys", "hotkey_lock_track", fallback="None")
+    config["hotkey_lock_track"] = [
+        item.strip()
+        for item in raw_lock_track.split(",")
+        if item.strip() and item.strip().lower() != "none"
+    ]
     raw_lock_strength = parser.get("Hotkeys", "hotkey_lock_strength", fallback="F5")
     config["hotkey_lock_strength"] = [
         item.strip()
@@ -1200,6 +1214,29 @@ def api_makcu_ports() -> dict[str, Any]:
             }
         )
     return {"ok": True, "ports": ports}
+
+
+@app.post("/api/hotkeys/record")
+def api_record_hotkey(payload: HotkeyRecordRequest) -> dict[str, Any]:
+    from logic.hotkey_recorder import record_hotkey_once, save_hotkey_to_config
+
+    captured = record_hotkey_once(timeout_s=payload.timeout_s)
+    if captured is None:
+        return {"ok": False, "captured": None, "message": "Cancelled or timed out before a key/mouse button was pressed."}
+    with CONFIG_LOCK:
+        save_hotkey_to_config(
+            payload.field,
+            captured,
+            config_path=CONFIG_PATH,
+            disable_auto_aim=bool(payload.disable_auto_aim and payload.field in {"hotkey_lock_track", "hotkey_targeting"}),
+        )
+    return {
+        "ok": True,
+        "captured": captured,
+        "label": Buttons.describe(captured),
+        "config": _snapshot_config(),
+        "version": _config_file_version(),
+    }
 
 
 @app.get("/api/config")

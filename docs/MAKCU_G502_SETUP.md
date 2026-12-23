@@ -61,22 +61,33 @@ MAKCU 盒体共提供三个物理 USB 接口，切勿插混：
 
 ---
 
-## 4. 本软件连接自检（不启动游戏先测通道）
+## 4. 本软件一键启动、按键录入与连接验证（不启动游戏先测通道）
 
-安装好依赖并插好 MAKCU 后，在项目根目录运行内置命令行诊断工具（需处于项目的 Python `.venv` 环境或已装 `pyserial`）：
+安装好依赖并插好 MAKCU 后，可以直接使用根目录的脚本完成通道测试、侧键录入与一键启动：
 
 ```powershell
-# 1. 自动扫描 CH343 串口、协商 4M 波特率并读取固件版本号
-.\.venv\Scripts\python.exe -m logic.makcu
+# 1. 一键测试 MAKCU 串口握手 + 10x10 像素闭合方框移动（确认桌面指针回原点）
+.\run_makcu.bat --test-move
 
-# 2. 发送一个 10x10 像素的闭合测试方框移动（桌面观察光标回原点）
-.\.venv\Scripts\python.exe -m logic.makcu --test-move
+# 2. 录制鼠标侧键或键盘热键（按一次鼠标任意侧键/宏键，自动识别 VK 并写入 config.ini）
+.\record_hotkey.bat
 
-# 如需手动指定串口与波特率：
+# 3. 硬件 preflight 自检（不启动主循环）
+.\run_makcu.bat --check
+
+# 4. 一键切换为 MAKCU 硬件通道并启动主程序
+.\run_makcu.bat
+```
+
+或使用底层诊断 CLI 指定端口：
+
+```powershell
 .\.venv\Scripts\python.exe -m logic.makcu --port COM3 --baudrate 4000000 --test-move
 ```
 
 正常输出会显示 `OK: Connected port=COMx baud=4000000 version=km.MAKCU`。若桌面指针跟着画了一个极小闭合正方形，说明鼠标硬件通信链已 100% 打通。
+
+> **关于按键触发模式**：默认 `mouse_auto_aim = False`，即关闭持续自动锁（仅显示检测状态），**按住 `hotkey_lock_track`（默认 `X1MouseButton` 后侧键）时单目标强锁不乱跳，松开立刻停止锁定**。不确定鼠标侧键名称时，直接双击 `record_hotkey.bat` 按一下你要用的侧键即可自动写入。
 
 ---
 
@@ -101,8 +112,8 @@ arduino_shoot = False
 [Makcu]
 makcu_move = True
 makcu_shoot = True
-makcu_port = auto
-makcu_baudrate = 4000000
+makcu_port = COM5
+makcu_baudrate = 115200
 makcu_auto_baud = True
 makcu_line_ending = auto
 makcu_16_bit_mouse = True

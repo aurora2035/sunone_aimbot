@@ -22,6 +22,45 @@ GAME_EXE_NAMES = {
     "ow2": ("overwatch.exe",),
 }
 
+# Known non-game desktop, launcher, browser, chat, and utility processes where
+# hotkey-free auto-aim must stay idle rather than dragging the desktop cursor.
+NON_GAME_EXE_NAMES = frozenset({
+    "battle.net.exe",
+    "explorer.exe",
+    "searchhost.exe",
+    "shellexperiencehost.exe",
+    "startmenuexperiencehost.exe",
+    "applicationframehost.exe",
+    "steam.exe",
+    "steamwebhelper.exe",
+    "epicgameslauncher.exe",
+    "eadesktop.exe",
+    "riotclientux.exe",
+    "riotclientservices.exe",
+    "discord.exe",
+    "chrome.exe",
+    "msedge.exe",
+    "firefox.exe",
+    "opera.exe",
+    "brave.exe",
+    "qq.exe",
+    "wechat.exe",
+    "weixin.exe",
+    "code.exe",
+    "pycharm64.exe",
+    "devenv.exe",
+    "windowsterminal.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "cmd.exe",
+    "conhost.exe",
+    "taskmgr.exe",
+    "lghub.exe",
+    "lghub_system_tray.exe",
+    "nvidia app.exe",
+    "nvcontainer.exe",
+})
+
 # Window-title keywords used only when exe path cannot be queried (e.g., an
 # elevated game process blocking OpenProcess).
 GAME_TITLE_KEYWORDS = {
@@ -179,6 +218,25 @@ def detect_foreground_game_state() -> tuple[Optional[str], bool]:
             pass
     title, exe = _window_title_and_exe()
     return match_game_from_window(title, exe), False
+
+
+def is_non_game_window(title: str, exe: str) -> bool:
+    """Return True if the foreground window clearly belongs to a launcher/shell/browser."""
+    exe_base = os.path.basename(exe.strip()).lower() if exe else ""
+    if exe_base and exe_base in NON_GAME_EXE_NAMES:
+        return True
+    title_lower = (title or "").strip().lower()
+    if not exe_base and title_lower in {"program manager", "task switching", "战网", "battle.net"}:
+        return True
+    return False
+
+
+def is_foreground_non_game() -> bool:
+    """Return True when the active foreground window is a known non-game desktop app."""
+    if platform.system() != "Windows":
+        return False
+    title, exe = _window_title_and_exe()
+    return is_non_game_window(title, exe)
 
 
 def detect_foreground_game() -> Optional[str]:

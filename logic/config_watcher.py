@@ -184,8 +184,16 @@ class Config:
             value = self._ensure_and_get(section, option, default, casters[kind], kind)
             setattr(self, aliases.get(option, option), value)
 
-        self.hotkey_targeting_list = [t.strip() for t in str(self.hotkey_targeting).split(",") if t.strip()]
-        self.hotkey_lock_track_list = [t.strip() for t in str(getattr(self, "hotkey_lock_track", "CapsLock")).split(",") if t.strip()]
+        self.hotkey_targeting_list = [
+            t.strip()
+            for t in str(self.hotkey_targeting).split(",")
+            if t.strip() and t.strip().lower() != "none"
+        ]
+        self.hotkey_lock_track_list = [
+            t.strip()
+            for t in str(getattr(self, "hotkey_lock_track", "None")).split(",")
+            if t.strip() and t.strip().lower() != "none"
+        ]
         self.hotkey_lock_strength_list = [
             t.strip()
             for t in str(getattr(self, "hotkey_lock_strength", "F5")).split(",")

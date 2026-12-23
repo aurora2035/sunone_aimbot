@@ -104,7 +104,7 @@ class InputBackend:
         if self.mode == "win32":
             from logic.buttons import Buttons
 
-            key_code = Buttons.KEY_CODES.get(key_name)
+            key_code = Buttons.get_key_code(key_name)
             return bool(key_code and self.win32api.GetAsyncKeyState(key_code) < 0)
 
         with self._lock:
@@ -152,6 +152,8 @@ class InputBackend:
             "left": "LeftMouseButton",
             "right": "RightMouseButton",
             "middle": "MiddleMouseButton",
+            "x1": "X1MouseButton",
+            "x2": "X2MouseButton",
         }.get(button.name)
 
     def _normalize_key(self, key):

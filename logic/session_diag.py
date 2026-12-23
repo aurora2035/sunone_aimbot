@@ -151,6 +151,8 @@ class SessionDiagRecorder:
         self._fg_cache: dict[str, Any] = {}
         self._fg_cache_at: float = 0.0
         self._last_profile_sig: Optional[tuple[Any, ...]] = None
+        self._last_signal_at: float = 0.0
+        self._seg_manual_mode: bool = False
 
     # -------------------------------------------------------------- lifecycle
     def enable(
@@ -192,6 +194,8 @@ class SessionDiagRecorder:
             self._fg_cache_hwnd = -1
             self._fg_cache = {}
             self._last_profile_sig = None
+            self._last_signal_at = 0.0
+            self._seg_manual_mode = False
 
             self._queue = queue.Queue(maxsize=1024)
             self.enabled = True
@@ -358,6 +362,12 @@ class SessionDiagRecorder:
                 "ioctl_dropped": getattr(gh, "ioctl_dropped", None) if gh is not None else None,
             },
             "makcu_connected": bool(getattr(mk, "is_connected", False)) if mk is not None else False,
+            "makcu": {
+                "connected": bool(getattr(mk, "is_connected", False)) if mk is not None else False,
+                "port": getattr(mk, "connected_port", None) if mk is not None else None,
+                "baud": getattr(mk, "active_baudrate", None) if mk is not None else None,
+                "version": getattr(mk, "firmware_version", None) if mk is not None else None,
+            },
         }
 
     def _poll_foreground(self, now_wall: float) -> dict[str, Any]:
@@ -560,6 +570,12 @@ class SessionDiagRecorder:
         shot_tag: Optional[str] = None
         save_raw_too = False
 
+        lock_key_getter = getattr(mouse, "get_lock_track_key_state", None)
+        lock_key_held = bool(lock_key_getter()) if callable(lock_key_getter) else bool(strict_lock)
+        manual_hold = bool(shooting_state or lock_key_held)
+        auto_only = bool(strict_lock and getattr(cfg, "mouse_auto_aim", False) and not manual_hold)
+        has_signal = bool(raw_boxes_list or kept_boxes_list or target_dict is not None)
+
         with self._lock:
             if not self.enabled:
                 return
@@ -568,7 +584,9 @@ class SessionDiagRecorder:
                 self._last_profile_sig = prof_sig
                 self._enqueue(("event", {"phase": "profile_snapshot", "frame": self._frame_seq, "mouse": self._mouse_profile_payload(mouse)}))
 
-            if strict_lock and not self._in_seg:
+            if strict_lock and not self._in_seg and ((not auto_only) or has_signal):
+                self._seg_manual_mode = not auto_only
+                self._last_signal_at = now_wall
                 self._start_segment_locked(now_wall=now_wall, fg_info=fg_info, mouse=mouse)
                 for pre in self._pre_buffer:
                     self._enqueue(("event", pre))
@@ -581,10 +599,23 @@ class SessionDiagRecorder:
                 stats["last_fg_exe"] = fg_info.get("exe", "")
                 stats["last_game"] = getattr(mouse, "detected_game", None)
 
+                if manual_hold and strict_lock:
+                    self._seg_manual_mode = True
+                if has_signal:
+                    self._last_signal_at = now_wall
+
                 mx = int(out_dict["move_x"]) if out_dict else 0
                 my = int(out_dict["move_y"]) if out_dict else 0
                 stats["sum_move_x"] += mx
                 stats["sum_move_y"] += my
+                is_rev = bool(
+                    target_dict is not None
+                    and abs(float(target_dict.get("dx_px", 0.0))) >= 25.0
+                    and mx != 0
+                    and (float(target_dict.get("dx_px", 0.0)) * mx) < 0.0
+                )
+                if is_rev:
+                    stats["reverse_frames"] += 1
                 if target_dict is not None:
                     stats["target_frames"] += 1
                     stats["dpx_samples"].append((target_dict["dx_px"], target_dict["dy_px"]))
@@ -597,15 +628,26 @@ class SessionDiagRecorder:
                     if mx > 0:
                         stats["horiz_right_frames"] += 1
 
-                if not strict_lock:
-                    # Key released -> finalize segment cleanly with final snapshot.
+                end_reason: Optional[str] = None
+                if self._seg_manual_mode:
+                    if not strict_lock:
+                        end_reason = "key_release"
+                else:
+                    if not strict_lock:
+                        end_reason = "auto_paused"
+                    elif (not has_signal) and (now_wall - self._last_signal_at) >= 1.5:
+                        end_reason = "idle_timeout"
+
+                if end_reason is not None:
                     event["phase"] = "release"
                     event["seg_id"] = stats["seg_id"]
                     event["seg_frame"] = stats["frames"]
                     self._enqueue(("event", event))
-                    if raw_image is not None and self._shots_saved < self._max_shots:
+                    if raw_image is not None and self._shots_saved < self._max_shots and (
+                        self._seg_manual_mode or has_signal
+                    ):
                         shot_tag = f"seg{stats['seg_id']:03d}_f{stats['frames']:04d}_release"
-                    self._finalize_segment_locked(reason="key_release")
+                    self._finalize_segment_locked(reason=end_reason)
                 else:
                     event["phase"] = "active"
                     event["seg_id"] = stats["seg_id"]
@@ -618,6 +660,10 @@ class SessionDiagRecorder:
                             shot_tag = f"seg{stats['seg_id']:03d}_f{sf:04d}_start"
                             save_raw_too = (sf == 1)
                             self._last_shot_at = now_wall
+                        elif is_rev and (now_wall - self._last_event_shot_at) >= 0.10:
+                            shot_tag = f"seg{stats['seg_id']:03d}_f{sf:04d}_rev"
+                            self._last_event_shot_at = now_wall
+                            self._last_shot_at = now_wall
                         elif (abs(mx) >= 3 and abs(my) <= 2) and (now_wall - self._last_horiz_shot_at) >= 0.12:
                             shot_tag = f"seg{stats['seg_id']:03d}_f{sf:04d}_horiz"
                             self._last_horiz_shot_at = now_wall
@@ -629,9 +675,12 @@ class SessionDiagRecorder:
                             shot_tag = f"seg{stats['seg_id']:03d}_f{sf:04d}_change"
                             self._last_event_shot_at = now_wall
                             self._last_shot_at = now_wall
-                        elif (now_wall - self._last_shot_at) >= self._shot_interval_s:
+                        elif (self._seg_manual_mode or has_signal) and (now_wall - self._last_shot_at) >= self._shot_interval_s:
                             shot_tag = f"seg{stats['seg_id']:03d}_f{sf:04d}_tick"
                             self._last_shot_at = now_wall
+
+                    if (not self._seg_manual_mode) and stats["frames"] >= 900:
+                        self._finalize_segment_locked(reason="segment_split")
             else:
                 pre_copy = dict(event)
                 pre_copy["phase"] = "pre_trigger"
@@ -661,6 +710,7 @@ class SessionDiagRecorder:
             "suppressed_frames": 0,
             "horiz_only_frames": 0,
             "horiz_right_frames": 0,
+            "reverse_frames": 0,
             "sum_move_x": 0,
             "sum_move_y": 0,
             "dpx_samples": [],
@@ -771,7 +821,8 @@ class SessionDiagRecorder:
             f"[seg_{st['seg_id']:03d}] {st['start_iso']} dur={st['duration_ms']}ms "
             f"frames={st['frames']} target_frames={st['target_frames']} "
             f"sup={st['suppressed_frames']} horiz_only={st['horiz_only_frames']} "
-            f"(right={st['horiz_right_frames']}) sum_move=({st['sum_move_x']}, {st['sum_move_y']}) "
+            f"(right={st['horiz_right_frames']}) rev={st.get('reverse_frames', 0)} "
+            f"sum_move=({st['sum_move_x']}, {st['sum_move_y']}) "
             f"avg_dpx=({st['avg_dx_px']}, {st['avg_dy_px']}) "
             f"game={st['start_game']}->{st['last_game']} fg={st['start_fg_exe']}->{st['last_fg_exe']} "
             f"reason={st['reason']} shots={st['shots_saved']}\n"
