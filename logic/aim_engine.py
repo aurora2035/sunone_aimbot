@@ -120,6 +120,12 @@ class AimParameters:
     coast_ms: float = 0.0
     ads_scale: float = 1.0
     recoil_y_damp: float = 0.0
+    auto_recoil: bool = False
+    recoil_pitch_deg_s: float = 7.5
+    recoil_yaw_deg_s: float = 0.0
+    recoil_delay_ms: float = 55.0
+    recoil_max_time_ms: float = 2200.0
+    recoil_adaptive: bool = True
 
     def sanitized(self) -> "AimParameters":
         """Return a copy with safe values; never raises on bad config input."""
@@ -170,6 +176,12 @@ class AimParameters:
         p.coast_ms = _clamp(_finite(p.coast_ms, 0.0), 0.0, 160.0)
         p.ads_scale = _clamp(_finite(p.ads_scale, 1.0), 0.05, 5.0)
         p.recoil_y_damp = _clamp(_finite(p.recoil_y_damp, 0.0), 0.0, 0.90)
+        p.auto_recoil = bool(p.auto_recoil)
+        p.recoil_pitch_deg_s = _clamp(_finite(p.recoil_pitch_deg_s, 7.5), -60.0, 60.0)
+        p.recoil_yaw_deg_s = _clamp(_finite(p.recoil_yaw_deg_s, 0.0), -30.0, 30.0)
+        p.recoil_delay_ms = _clamp(_finite(p.recoil_delay_ms, 55.0), 0.0, 1000.0)
+        p.recoil_max_time_ms = _clamp(_finite(p.recoil_max_time_ms, 2200.0), 0.0, 15000.0)
+        p.recoil_adaptive = bool(p.recoil_adaptive)
         return p
 
 
@@ -314,20 +326,44 @@ class AimController:
         self._last_eff_cpd_x: float = 0.0
         self._last_eff_cpd_y: float = 0.0
         self._last_coast_ts: Optional[float] = None
+        self._fire_started_at: Optional[float] = None
+        self._last_recoil_ts: Optional[float] = None
+        self._recoil_pend_x: float = 0.0
+        self._recoil_pend_y: float = 0.0
+        self._learned_recoil_y_deg_s: float = 0.0
+        self._last_recoil_move_x: int = 0
+        self._last_recoil_move_y: int = 0
         self.last_output = AimOutput()
 
-    def clear_target(self) -> None:
+    def clear_target(self, keep_recoil: bool = False) -> None:
         """Reset transient tracking state while keeping learned input lag."""
+        fire_started = self._fire_started_at if keep_recoil else None
+        last_rec_ts = self._last_recoil_ts if keep_recoil else None
+        rec_px = self._recoil_pend_x if keep_recoil else 0.0
+        rec_py = self._recoil_pend_y if keep_recoil else 0.0
+        learned_rec = self._learned_recoil_y_deg_s if keep_recoil else 0.0
         self.reset(keep_lag=True)
+        if keep_recoil:
+            self._fire_started_at = fire_started
+            self._last_recoil_ts = last_rec_ts
+            self._recoil_pend_x = rec_px
+            self._recoil_pend_y = rec_py
+            self._learned_recoil_y_deg_s = learned_rec
 
     def rollback_camera(self, move_x: int, move_y: int) -> None:
         """Undo the camera estimate for counts a backend did not deliver."""
         if move_x == 0 and move_y == 0:
             return
+        aim_mx = int(move_x) - int(self._last_recoil_move_x)
+        aim_my = int(move_y) - int(self._last_recoil_move_y)
+        self._last_recoil_move_x = 0
+        self._last_recoil_move_y = 0
+        if aim_mx == 0 and aim_my == 0:
+            return
         cpd_x = self._last_eff_cpd_x if self._last_eff_cpd_x > 1e-6 else (self._counts_per_deg_x / max(self.eff_gain_scale, 1e-6))
         cpd_y = self._last_eff_cpd_y if self._last_eff_cpd_y > 1e-6 else (self._counts_per_deg_y / max(self.eff_gain_scale, 1e-6))
-        dx_deg = move_x / cpd_x
-        dy_deg = move_y / cpd_y
+        dx_deg = aim_mx / cpd_x
+        dy_deg = aim_my / cpd_y
         self.camera_angle_x -= dx_deg
         self.camera_angle_y -= dy_deg
         popped = False
@@ -588,6 +624,8 @@ class AimController:
 
         if not target_changed and dt <= 0.0:
             # Duplicate or out-of-order timestamp: emit zero move cleanly.
+            self._last_recoil_move_x = 0
+            self._last_recoil_move_y = 0
             out = AimOutput(
                 move_x=0,
                 move_y=0,
@@ -856,8 +894,13 @@ class AimController:
 
                     def_idx = min(default_k, len(errs) - 1)
                     default_err = errs[def_idx]
-                    noise_floor = max(0.45, 2.8 * sigma_ang)
-                    move_floor = max(0.80, 3.2 * sigma_ang)
+                    if self.eff_gain_scale <= 1.25:
+                        # At 90-120 FPS normal tracking, 1-2px box jitter should not trip lag recalibration.
+                        noise_floor = max(0.58, 3.1 * sigma_ang)
+                        move_floor = max(1.05, 3.8 * sigma_ang)
+                    else:
+                        noise_floor = max(0.45, 2.8 * sigma_ang)
+                        move_floor = max(0.80, 3.2 * sigma_ang)
                     if (
                         (not part_changed)
                         and (not overshot)
@@ -1366,14 +1409,42 @@ class AimController:
                     self.pending_x = 0.0
                     self.pending_y = 0.0
 
-        dx_deg = move_x / eff_cpd_x
-        dy_deg = move_y / eff_cpd_y
+        aim_move_x = move_x
+        aim_move_y = move_y
+        dx_deg = aim_move_x / eff_cpd_x
+        dy_deg = aim_move_y / eff_cpd_y
         self.camera_angle_x += dx_deg
         self.camera_angle_y += dy_deg
-        if move_x != 0 or move_y != 0:
+        if aim_move_x != 0 or aim_move_y != 0:
             self._moves.append(_MoveEntry(now, dx_deg, dy_deg, False))
         self._prev_angle_x = angle_x
         self._prev_angle_y = angle_y
+
+        rec_x, rec_y = self._compute_recoil_counts(
+            cap_time,
+            firing=firing,
+            active=active,
+            eff_cpd_x=eff_cpd_x,
+            eff_cpd_y=eff_cpd_y,
+            angle_x_err=angle_x,
+            angle_y_err=angle_y,
+            allow_learn=(not target_changed) and (not gap_reset) and (not part_changed) and (self.eff_gain_scale < 1.50),
+        )
+        if p.max_counts_per_frame > 0.0:
+            limit = int(p.max_counts_per_frame)
+            if limit > 0:
+                move_x = max(-limit, min(limit, aim_move_x + rec_x))
+                move_y = max(-limit, min(limit, aim_move_y + rec_y))
+                rec_x = move_x - aim_move_x
+                rec_y = move_y - aim_move_y
+            else:
+                move_x = aim_move_x + rec_x
+                move_y = aim_move_y + rec_y
+        else:
+            move_x = aim_move_x + rec_x
+            move_y = aim_move_y + rec_y
+        self._last_recoil_move_x = rec_x
+        self._last_recoil_move_y = rec_y
 
         # Visualization uses the un-lagged screen position + lead so debug lines
         # match what the user sees on the captured frame.
@@ -1399,12 +1470,142 @@ class AimController:
         self.last_output = output
         return output
 
+    def _compute_recoil_counts(
+        self,
+        ts: float,
+        *,
+        firing: bool,
+        active: bool,
+        eff_cpd_x: float,
+        eff_cpd_y: float,
+        angle_x_err: Optional[float] = None,
+        angle_y_err: Optional[float] = None,
+        allow_learn: bool = False,
+    ) -> tuple[int, int]:
+        """Compute recoil pull-down counts strictly isolated from Smith camera_angle."""
+        p = self.params
+        if (not active) or (not p.auto_recoil) or (not firing):
+            self._fire_started_at = None
+            self._last_recoil_ts = None
+            self._recoil_pend_x = 0.0
+            self._recoil_pend_y = 0.0
+            if not p.auto_recoil:
+                self._learned_recoil_y_deg_s = 0.0
+            else:
+                self._learned_recoil_y_deg_s *= 0.85
+            return (0, 0)
+
+        if self._fire_started_at is None:
+            self._fire_started_at = ts
+            self._last_recoil_ts = ts
+            self._recoil_pend_x = 0.0
+            self._recoil_pend_y = 0.0
+            return (0, 0)
+
+        elapsed_ms = max(0.0, (ts - self._fire_started_at) * 1000.0)
+        if elapsed_ms < p.recoil_delay_ms:
+            self._last_recoil_ts = ts
+            return (0, 0)
+        if p.recoil_max_time_ms > 0.0 and elapsed_ms > p.recoil_max_time_ms:
+            self._last_recoil_ts = ts
+            self._recoil_pend_x = 0.0
+            self._recoil_pend_y = 0.0
+            return (0, 0)
+
+        prev_ts = self._last_recoil_ts if self._last_recoil_ts is not None else ts
+        rec_dt = ts - prev_ts
+        self._last_recoil_ts = ts
+        if rec_dt <= 0.0 or rec_dt > 0.25:
+            return (0, 0)
+
+        if (
+            p.recoil_adaptive
+            and allow_learn
+            and elapsed_ms >= (p.recoil_delay_ms + 35.0)
+            and angle_y_err is not None
+            and (angle_x_err is None or abs(angle_x_err) < 4.0)
+        ):
+            y_dead = max(0.12, p.deadzone_deg * 2.0)
+            if angle_y_err > y_dead or angle_y_err < -(y_dead * 1.4):
+                err_sig = _clamp(angle_y_err, -2.5, 2.5)
+                learn_step = err_sig * min(0.05, rec_dt * 1.8) * 18.0
+                max_pos = max(16.0, abs(p.recoil_pitch_deg_s) * 2.0)
+                min_neg = -abs(p.recoil_pitch_deg_s) * 0.75
+                self._learned_recoil_y_deg_s = _clamp(
+                    self._learned_recoil_y_deg_s + learn_step, min_neg, max_pos
+                )
+
+        eff_pitch = p.recoil_pitch_deg_s + (self._learned_recoil_y_deg_s if p.recoil_adaptive else 0.0)
+        if p.recoil_pitch_deg_s >= 0.0:
+            eff_pitch = max(0.0, eff_pitch)
+        eff_yaw = p.recoil_yaw_deg_s
+
+        cmd_rx = eff_yaw * rec_dt * eff_cpd_x
+        cmd_ry = eff_pitch * rec_dt * eff_cpd_y
+        if self._recoil_pend_x * cmd_rx < 0.0:
+            self._recoil_pend_x = 0.0
+        if self._recoil_pend_y * cmd_ry < 0.0:
+            self._recoil_pend_y = 0.0
+        self._recoil_pend_x += cmd_rx
+        self._recoil_pend_y += cmd_ry
+        rx = int(math.trunc(self._recoil_pend_x))
+        ry = int(math.trunc(self._recoil_pend_y))
+        self._recoil_pend_x = _clamp(self._recoil_pend_x - rx, -0.9999, 0.9999)
+        self._recoil_pend_y = _clamp(self._recoil_pend_y - ry, -0.9999, 0.9999)
+        return (rx, ry)
+
+    def step_recoil_only(
+        self,
+        timestamp: Optional[float] = None,
+        *,
+        firing: bool = False,
+        active: bool = True,
+        ads_active: bool = False,
+    ) -> AimOutput:
+        """Apply pure recoil pull-down while firing without a visual target."""
+        p = self.params
+        cap_time = time.perf_counter() if timestamp is None else float(timestamp)
+        ads_mult = p.ads_scale if (ads_active and p.ads_scale > 0.0) else 1.0
+        eff_cpd_x = (self._counts_per_deg_x / max(self.eff_gain_scale, 1e-6)) * ads_mult
+        eff_cpd_y = (self._counts_per_deg_y / max(self.eff_gain_scale, 1e-6)) * ads_mult
+        self._last_eff_cpd_x = eff_cpd_x
+        self._last_eff_cpd_y = eff_cpd_y
+
+        prev_ts = self._last_recoil_ts
+        rec_x, rec_y = self._compute_recoil_counts(
+            cap_time,
+            firing=firing,
+            active=active,
+            eff_cpd_x=eff_cpd_x,
+            eff_cpd_y=eff_cpd_y,
+            allow_learn=False,
+        )
+        if p.max_counts_per_frame > 0.0:
+            limit = int(p.max_counts_per_frame)
+            if limit > 0:
+                rec_x = max(-limit, min(limit, rec_x))
+                rec_y = max(-limit, min(limit, rec_y))
+        self._last_recoil_move_x = rec_x
+        self._last_recoil_move_y = rec_y
+        dt_ms = (cap_time - prev_ts) * 1000.0 if (prev_ts is not None and cap_time > prev_ts) else 0.0
+        out = AimOutput(
+            move_x=rec_x,
+            move_y=rec_y,
+            predicted_x=p.capture_width / 2.0,
+            predicted_y=p.capture_height / 2.0,
+            dt_ms=dt_ms,
+            target_changed=False,
+        )
+        self.last_output = out
+        return out
+
     def coast(
         self,
         timestamp: Optional[float] = None,
         sent_time: Optional[float] = None,
         active: bool = True,
         ads_active: bool = False,
+        firing: bool = False,
     ) -> AimOutput:
         """Brief inertial dead-reckoning step when a moving target drops out for 1-3 frames."""
         p = self.params
@@ -1418,20 +1619,28 @@ class AimController:
             or self._osc_cooldown_y > 0
             or len(self._vel_samples) < 2
         ):
+            self._last_recoil_move_x = 0
+            self._last_recoil_move_y = 0
             return AimOutput()
 
         cap_time = time.perf_counter() if timestamp is None else float(timestamp)
         age_s = cap_time - self.last_time
         if age_s <= 0.0 or age_s * 1000.0 > p.coast_ms:
+            self._last_recoil_move_x = 0
+            self._last_recoil_move_y = 0
             return AimOutput()
 
         spd = math.hypot(self.vel_x_deg_s, self.vel_y_deg_s)
         if spd < 8.0:
+            self._last_recoil_move_x = 0
+            self._last_recoil_move_y = 0
             return AimOutput()
 
         prev_ts = self._last_coast_ts if self._last_coast_ts is not None else self.last_time
         coast_dt = cap_time - prev_ts
         if coast_dt <= 0.0 or coast_dt > 0.045:
+            self._last_recoil_move_x = 0
+            self._last_recoil_move_y = 0
             return AimOutput()
         self._last_coast_ts = cap_time
 
@@ -1478,12 +1687,38 @@ class AimController:
                 self.pending_y = 0.0
 
         now = cap_time if sent_time is None else float(sent_time)
-        dx_deg = move_x / eff_cpd_x
-        dy_deg = move_y / eff_cpd_y
+        aim_move_x = move_x
+        aim_move_y = move_y
+        dx_deg = aim_move_x / eff_cpd_x
+        dy_deg = aim_move_y / eff_cpd_y
         self.camera_angle_x += dx_deg
         self.camera_angle_y += dy_deg
-        if move_x != 0 or move_y != 0:
+        if aim_move_x != 0 or aim_move_y != 0:
             self._moves.append(_MoveEntry(now, dx_deg, dy_deg, False))
+
+        rec_x, rec_y = self._compute_recoil_counts(
+            cap_time,
+            firing=firing,
+            active=active,
+            eff_cpd_x=eff_cpd_x,
+            eff_cpd_y=eff_cpd_y,
+            allow_learn=False,
+        )
+        if p.max_counts_per_frame > 0.0:
+            limit = int(p.max_counts_per_frame)
+            if limit > 0:
+                move_x = max(-limit, min(limit, aim_move_x + rec_x))
+                move_y = max(-limit, min(limit, aim_move_y + rec_y))
+                rec_x = move_x - aim_move_x
+                rec_y = move_y - aim_move_y
+            else:
+                move_x = aim_move_x + rec_x
+                move_y = aim_move_y + rec_y
+        else:
+            move_x = aim_move_x + rec_x
+            move_y = aim_move_y + rec_y
+        self._last_recoil_move_x = rec_x
+        self._last_recoil_move_y = rec_y
 
         out = AimOutput(
             move_x=move_x,

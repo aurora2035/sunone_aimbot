@@ -307,7 +307,7 @@ def init():
             if hotkeys_watcher.app_pause != 0:
                 visuals.clear()
                 shooting.submit(False, False)
-                mouse.notify_no_target(frame_time, grace_ms=0.0)
+                mouse.notify_no_target(frame_time, grace_ms=0.0, allow_recoil=False)
                 if hasattr(mouse, "consume_switch_target_trigger"):
                     mouse.consume_switch_target_trigger()
                 if cfg.show_window or cfg.show_overlay:

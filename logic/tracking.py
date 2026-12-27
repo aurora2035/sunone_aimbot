@@ -69,8 +69,9 @@ class SimpleTracker:
         w = max(1.0, float(track.xyxy[2] - track.xyxy[0]))
         h = max(1.0, float(track.xyxy[3] - track.xyxy[1]))
         max_shift = max(self.min_gate_px, max(w, h) * 1.25)
-        dx = max(-max_shift, min(max_shift, track.vx_px * dt))
-        dy = max(-max_shift, min(max_shift, track.vy_px * dt))
+        damp = 0.85 ** min(track.missed, 6) if track.missed > 0 else 1.0
+        dx = max(-max_shift, min(max_shift, track.vx_px * dt * damp))
+        dy = max(-max_shift, min(max_shift, track.vy_px * dt * damp))
         pred = np.array(
             [track.xyxy[0] + dx, track.xyxy[1] + dy, track.xyxy[2] + dx, track.xyxy[3] + dy],
             dtype=np.float32,
@@ -136,14 +137,27 @@ class SimpleTracker:
             pairs: list[tuple[float, int, int]] = []
             for ti, track in enumerate(active):
                 d_ti = float(diag[ti])
+                px1, py1, px2, py2 = pred_boxes[ti]
+                t_area = float(trk_areas[ti])
                 for di in range(n):
                     if int(classes[di]) != track.cls:
                         continue
                     ratio = float(area_ratio[di, ti])
-                    if ratio < 0.35 or ratio > 2.8:
+                    ov = float(iou[di, ti])
+                    ix1 = max(float(boxes[di, 0]), float(px1))
+                    iy1 = max(float(boxes[di, 1]), float(py1))
+                    ix2 = min(float(boxes[di, 2]), float(px2))
+                    iy2 = min(float(boxes[di, 3]), float(py2))
+                    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+                    ov_min = inter / max(1.0, min(float(det_areas[di]), t_area))
+                    # Allow partial-peek <-> full-body size transitions when boxes share high overlap,
+                    # while keeping strict 0.35..2.8 area check for disjoint boxes.
+                    if ov >= 0.20 or ov_min >= 0.45:
+                        if ratio < 0.15 or ratio > 6.5:
+                            continue
+                    elif ratio < 0.35 or ratio > 2.8:
                         continue
                     g = float(gate[di, ti])
-                    ov = float(iou[di, ti])
                     dx_screen = float(centres[di, 0] - t_centres[ti, 0])
                     dy_screen = float(centres[di, 1] - t_centres[ti, 1])
                     along = (dx_screen * ray_ux + dy_screen * ray_uy) if shift_mag >= 4.0 else 0.0
@@ -153,21 +167,23 @@ class SimpleTracker:
                         else 0.0
                     )
 
-                    if g <= self.center_gate:
-                        if ov >= self.iou_threshold:
-                            score = ov + (1.0 - min(g, 1.0)) * 0.25
+                    has_direct_overlap = (ov >= self.iou_threshold) or (ov_min >= 0.55)
+                    max_side = max(d_ti, float(boxes[di, 2] - boxes[di, 0]), float(boxes[di, 3] - boxes[di, 1]))
+                    g_ov = float(dist[di, ti]) / max(max_side, 1e-6)
+                    if has_direct_overlap and g_ov <= self.center_gate:
+                        score = max(ov, ov_min * 0.65) + (1.0 - min(g_ov, 1.0)) * 0.25
+                        pairs.append((score, di, ti))
+                        continue
+                    if g <= self.center_gate and 0.45 <= ratio <= 2.2:
+                        if shift_mag >= 12.0 and along < -max(14.0, shift_mag * 0.55):
+                            # Displacement runs opposite to a large expected screen shift from camera rotation:
+                            # keep only as last-resort fallback below valid forward camera-shift matches.
+                            pairs.append((0.005, di, ti))
+                            continue
+                        score = (1.0 - g / max(self.center_gate, 1e-6)) * (self.iou_threshold * 0.9)
+                        if score > 0.0:
                             pairs.append((score, di, ti))
                             continue
-                        elif 0.45 <= ratio <= 2.2:
-                            if shift_mag >= 12.0 and along < -max(14.0, shift_mag * 0.55):
-                                # Displacement runs opposite to a large expected screen shift from camera rotation:
-                                # keep only as last-resort fallback below valid forward camera-shift matches.
-                                pairs.append((0.005, di, ti))
-                                continue
-                            score = (1.0 - g / max(self.center_gate, 1e-6)) * (self.iou_threshold * 0.9)
-                            if score > 0.0:
-                                pairs.append((score, di, ti))
-                                continue
 
                     if shift_mag >= 4.0 and 0.40 <= ratio <= 2.5:
                         max_along = max(d_ti * self.center_gate, min(260.0, shift_mag * 2.1 + 28.0))
@@ -199,11 +215,19 @@ class SimpleTracker:
                 cam_induced = bool(
                     used_cam_comp or (shift_mag >= 4.0 and along_step >= max(8.0, 0.40 * shift_mag))
                 )
+                old_area = max(1.0, float((track.xyxy[2] - track.xyxy[0]) * (track.xyxy[3] - track.xyxy[1])))
+                new_area = max(1.0, float((boxes[di, 2] - boxes[di, 0]) * (boxes[di, 3] - boxes[di, 1])))
+                area_step_ratio = new_area / old_area
+                size_jump = area_step_ratio < 0.65 or area_step_ratio > 1.55
                 dt = max(1e-4, now - track.last_time)
                 if dt < 0.15:
                     if cam_induced:
                         track.vx_px *= 0.35
                         track.vy_px *= 0.35
+                    elif size_jump:
+                        # Box occlusion/partial-cut shifts centroid vertically without true body velocity.
+                        track.vx_px *= 0.50
+                        track.vy_px *= 0.50
                     else:
                         raw_vx = step_dx / dt
                         raw_vy = step_dy / dt

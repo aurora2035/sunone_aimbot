@@ -111,6 +111,12 @@ def build_parameters(
         coast_ms=_num({"v": getattr(cfg, "aim_coast_ms", 0.0)}, "v", 0.0),
         ads_scale=_num({"v": getattr(cfg, "aim_ads_scale", 1.0)}, "v", 1.0),
         recoil_y_damp=_num({"v": getattr(cfg, "aim_recoil_y_damp", 0.0)}, "v", 0.0),
+        auto_recoil=_enabled({"v": getattr(cfg, "aim_auto_recoil", False)}, "v", False),
+        recoil_pitch_deg_s=_num({"v": getattr(cfg, "aim_recoil_pitch_deg_s", 7.5)}, "v", 7.5),
+        recoil_yaw_deg_s=_num({"v": getattr(cfg, "aim_recoil_yaw_deg_s", 0.0)}, "v", 0.0),
+        recoil_delay_ms=_num({"v": getattr(cfg, "aim_recoil_delay_ms", 55.0)}, "v", 55.0),
+        recoil_max_time_ms=_num({"v": getattr(cfg, "aim_recoil_max_time_ms", 2200.0)}, "v", 2200.0),
+        recoil_adaptive=_enabled({"v": getattr(cfg, "aim_recoil_adaptive", True)}, "v", True),
     )
     return params.sanitized()
 

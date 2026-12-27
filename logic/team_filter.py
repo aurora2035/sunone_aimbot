@@ -360,6 +360,7 @@ def is_likely_viewmodel(
     has_attached_head: bool,
     img_w: int,
     img_h: int,
+    conf: float = 1.0,
 ) -> bool:
     """Detect bottom-corner first-person weapon/arm boxes lacking a head."""
     if has_attached_head or img_w <= 0 or img_h <= 0:
@@ -377,7 +378,37 @@ def is_likely_viewmodel(
     wide_weapon = bw >= img_w * 0.36 and cy >= img_h * 0.62
     flat_gun = (bw / max(bh, 1.0)) >= 1.75 and bh >= img_h * 0.16 and cy >= img_h * 0.65
     corner_gun = edge_corner and bh >= img_h * 0.30 and abs(cx - img_w * 0.5) >= img_w * 0.18
-    return wide_weapon or flat_gun or corner_gun
+    # Small low-confidence weapon muzzle/arm/HUD stubs pinned in the bottom-left/right corner.
+    low_corner_stub = (
+        conf < 0.42
+        and bh < img_h * 0.28
+        and bw < img_w * 0.26
+        and ((x2 <= img_w * 0.28) or (x1 >= img_w * 0.72))
+    )
+    return wide_weapon or flat_gun or corner_gun or low_corner_stub
+
+
+def _is_likely_static_prop_or_hud(
+    box_xyxy: Sequence[float],
+    has_attached_head: bool,
+    img_w: int,
+    img_h: int,
+    conf: float,
+) -> bool:
+    """Filter low-confidence extreme aspect-ratio map props, doorframes, or border HUD bars."""
+    if has_attached_head or img_w <= 0 or img_h <= 0 or conf >= 0.48:
+        return False
+    x1, y1, x2, y2 = (float(v) for v in box_xyxy)
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    aspect = bh / bw
+    # Very narrow vertical wall-slit / lamppost / doorframe edge artifact.
+    if aspect >= 4.2 and bw <= 28.0:
+        return True
+    # Very flat horizontal strip pinned right at the top or bottom border (scoreboard/UI bar/beam).
+    if aspect <= 0.58 and (y1 <= 2.5 or y2 >= img_h - 2.5):
+        return True
+    return False
 
 
 def _box_area(box: Sequence[float]) -> float:
@@ -683,27 +714,44 @@ def filter_ally_and_viewmodel_with_reasons(
     # 2. Classify each player body against viewmodel & visual team cues.
     for pi in player_indices:
         b = boxes_xyxy[pi]
-        if filter_viewmodel and has_image and is_likely_viewmodel(b, bool(owned_heads[pi]), img_w, img_h):
-            body_status[pi] = "viewmodel"
-            reasons[pi] = "viewmodel"
-            continue
+        b_conf = 1.0
+        if confidences is not None and pi < len(confidences):
+            try:
+                b_conf = float(confidences[pi])
+            except (TypeError, ValueError):
+                b_conf = 1.0
 
         if has_image and mode != "off":
             status = classify_player_box(image_bgr, b, mode)
         else:
             status = "unknown"
+
+        if (
+            filter_viewmodel
+            and has_image
+            and status != "enemy"
+            and is_likely_viewmodel(b, bool(owned_heads[pi]), img_w, img_h, conf=b_conf)
+        ):
+            body_status[pi] = "viewmodel"
+            reasons[pi] = "viewmodel"
+            continue
+
+        if (
+            has_image
+            and status == "unknown"
+            and mode != "off"
+            and _is_likely_static_prop_or_hud(b, bool(owned_heads[pi]), img_w, img_h, conf=b_conf)
+        ):
+            body_status[pi] = "hud_icon"
+            reasons[pi] = "prop_hud"
+            continue
+
         if (
             status == "unknown"
             and has_image
             and mode.startswith("ow2_")
             and not owned_heads[pi]
-            and confidences is not None
-            and pi < len(confidences)
         ):
-            try:
-                b_conf = float(confidences[pi])
-            except (TypeError, ValueError):
-                b_conf = 1.0
             if b_conf < 0.29 and _is_ow2_revive_soul_badge(image_bgr, b, mode):
                 body_status[pi] = "hud_icon"
                 reasons[pi] = "hud_icon"

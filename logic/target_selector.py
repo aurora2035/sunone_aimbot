@@ -557,14 +557,19 @@ class TargetSelector:
             cw = max(1e-6, cbox[2] - cbox[0])
             ch = max(1e-6, cbox[3] - cbox[1])
             ov = _box_iou(cbox, pred_box)
+            ov_anchor = _box_iou(cbox, lock.anchor_xyxy)
+            ov_best = max(ov, ov_anchor)
             dist = math.hypot(ccx - pred_cx, ccy - pred_cy)
+            d_anchor = math.hypot(ccx - lock.anchor_cx, ccy - lock.anchor_cy)
+            d_best = min(dist, d_anchor)
+            d_other = float("inf")
             if lock.forbidden_boxes:
                 d_other = min(math.hypot(ccx - fx, ccy - fy) for fx, fy, _, _ in lock.forbidden_boxes)
-                other_gate = max(20.0, min(cw, ch) * 0.65, dt_gap * 220.0)
-                if not als:
-                    if d_other <= other_gate and d_other < dist * 0.90:
+                other_gate = max(48.0, max(cw, ch) * 1.15, dt_gap * 420.0)
+                if not (als & locked_ids):
+                    if ov_best < 0.20 and d_other <= other_gate and d_other < d_best * 0.92:
                         continue
-                elif ov < 0.15 and d_other <= other_gate and d_other < dist * 0.70:
+                elif ov_best < 0.15 and d_other <= max(20.0, min(cw, ch) * 0.65, dt_gap * 220.0) and d_other < d_best * 0.70:
                     continue
 
             cam_corr_ok = False
@@ -581,16 +586,31 @@ class TargetSelector:
                     cam_corr_rank = gate + abs(along - shift_mag) + 1.5 * perp
 
             matched = False
-            rank = dist
+            rank = d_best
+            untagged_in_crowd = bool(lock.forbidden_boxes) and not (als & locked_ids)
             if has_body == lock.anchor_is_body:
                 area_c = max(1.0, cw * ch)
                 area_ratio = area_c / anchor_area
                 ov_min = _box_inter_area(cbox, pred_box) / max(1.0, min(area_c, anchor_area))
-                size_ok = (0.25 <= area_ratio <= 4.0) or (ov_min >= 0.42)
-                if size_ok and (dist <= gate or ov >= 0.15 or ov_min >= 0.42):
+                ov_anchor_min = _box_inter_area(cbox, lock.anchor_xyxy) / max(1.0, min(area_c, anchor_area))
+                ov_min_best = max(ov_min, ov_anchor_min)
+                size_ok = (0.25 <= area_ratio <= 4.0) or (ov_min_best >= 0.42)
+                if untagged_in_crowd:
+                    # In multi-enemy scenes, a brand-new ID must show direct overlap/tight proximity
+                    # to either the predicted or last-seen anchor (unless every bystander is far away).
+                    crowd_clear = d_other > max(gate, d_best * 1.5)
+                    pos_ok = (
+                        (ov_best >= 0.14)
+                        or (ov_min_best >= 0.30)
+                        or (d_best <= max(28.0, lock.anchor_w * 1.15))
+                        or (crowd_clear and d_best <= gate)
+                    )
+                else:
+                    pos_ok = (d_best <= gate) or (ov_best >= 0.15) or (ov_min_best >= 0.42)
+                if size_ok and pos_ok:
                     matched = True
-                    rank = dist - max(ov, ov_min * 0.6) * 40.0
-                elif size_ok and cam_corr_ok:
+                    rank = d_best - max(ov_best, ov_min_best * 0.6) * 40.0
+                elif size_ok and (not untagged_in_crowd or cam_corr_rank <= gate + max(28.0, shift_mag * 0.5)) and cam_corr_ok:
                     matched = True
                     rank = cam_corr_rank
             elif lock.anchor_is_body and cand.cls == self.config.head_class:
@@ -680,32 +700,64 @@ class TargetSelector:
 
     # -------------------------------------------------------------- filtering
     @staticmethod
-    def _suppress_duplicates(candidates: list[Candidate], head_class: int) -> list[Candidate]:
-        """Drop duplicate overlapping detections of the same class."""
+    def _suppress_duplicates(
+        candidates: list[Candidate],
+        head_class: int,
+        prefer_ids: Optional[set[int]] = None,
+    ) -> tuple[list[Candidate], dict[int, set[int]]]:
+        """Drop duplicate overlapping detections of the same class while preserving locked entities."""
         if len(candidates) <= 1:
-            return candidates
-        ordered = sorted(candidates, key=lambda c: c.confidence, reverse=True)
+            return candidates, {}
+        pref = prefer_ids or set()
+        # Locate heads so full-body boxes that own a detected head beat arbitrary split fragments.
+        head_boxes = [c.xyxy for c in candidates if c.cls == head_class]
+
+        def _rank_key(cand: Candidate) -> tuple[int, float]:
+            is_pref = 1 if (cand.track_id is not None and cand.track_id in pref and cand.confidence >= 0.18) else 0
+            area = max(0.0, (cand.xyxy[2] - cand.xyxy[0]) * (cand.xyxy[3] - cand.xyxy[1]))
+            # Mild preference (+0.07) for more complete full-body detections over narrow split slices
+            # when confidence scores are nearly tied (~0.01-0.05 difference).
+            completeness = min(0.08, area / 60000.0) if cand.cls != head_class else 0.0
+            has_head_bonus = 0.0
+            if cand.cls != head_class and head_boxes:
+                bx1, by1, bx2, by2 = cand.xyxy
+                for hx1, hy1, hx2, hy2 in head_boxes:
+                    hcx = 0.5 * (hx1 + hx2)
+                    hcy = 0.5 * (hy1 + hy2)
+                    if bx1 - 6.0 <= hcx <= bx2 + 6.0 and by1 - 10.0 <= hcy <= by1 + 0.55 * (by2 - by1):
+                        has_head_bonus = 0.06
+                        break
+            return (is_pref, cand.confidence + completeness + has_head_bonus)
+
+        ordered = sorted(candidates, key=_rank_key, reverse=True)
         kept: list[Candidate] = []
+        merged_aliases: dict[int, set[int]] = {}
         for cand in ordered:
             thresh = 0.50 if cand.cls == head_class else 0.52
             area_c = max(1e-6, (cand.xyxy[2] - cand.xyxy[0]) * (cand.xyxy[3] - cand.xyxy[1]))
-            dup = False
+            dup_of: Optional[Candidate] = None
             for prev in kept:
                 if prev.cls == cand.cls:
                     if _box_iou(prev.xyxy, cand.xyxy) >= thresh:
-                        dup = True
+                        dup_of = prev
                         break
                     area_p = max(1e-6, (prev.xyxy[2] - prev.xyxy[0]) * (prev.xyxy[3] - prev.xyxy[1]))
                     inter = _box_inter_area(prev.xyxy, cand.xyxy)
                     ratio = area_c / area_p
                     if inter > 0.0 and 0.22 <= ratio <= 4.5 and (inter / min(area_p, area_c)) >= 0.68:
-                        dup = True
+                        dup_of = prev
                         break
-            if not dup:
+            if dup_of is None:
                 kept.append(cand)
-        return kept
+            elif cand.track_id is not None:
+                merged_aliases.setdefault(dup_of.index, set()).add(int(cand.track_id))
+        return kept, merged_aliases
 
-    def _eligible(self, candidates: Sequence[Candidate]) -> list[Candidate]:
+    def _eligible(
+        self,
+        candidates: Sequence[Candidate],
+        prefer_ids: Optional[set[int]] = None,
+    ) -> tuple[list[Candidate], dict[int, set[int]]]:
         c = self.config
         active = {c.player_class}
         if not c.disable_headshot:
@@ -727,7 +779,7 @@ class TargetSelector:
                 if x1 <= m or y1 <= m or x2 >= c.capture_width - m or y2 >= c.capture_height - m:
                     continue
             out.append(cand)
-        return self._suppress_duplicates(out, c.head_class)
+        return self._suppress_duplicates(out, c.head_class, prefer_ids=prefer_ids)
 
     def _apply_visibility(self, candidates: Sequence[Candidate]) -> None:
         c = self.config
@@ -822,7 +874,12 @@ class TargetSelector:
         if aim_active and grace_s > 0.0 and eff_strength >= 0.85:
             grace_s = max(grace_s, 0.120 if eff_strength >= 0.95 else 0.100)
         hold_release_s = max(0.0, float(getattr(c, "hold_release_ms", 460.0)) / 1000.0)
-        eligible = self._eligible(candidates)
+        prefer_ids: set[int] = set(self._last_alias_track_ids)
+        if self.last_track_id is not None:
+            prefer_ids.add(self.last_track_id)
+        if strict_lock and self._hold_lock is not None:
+            prefer_ids |= self._hold_lock.all_ids()
+        eligible, merged_aliases = self._eligible(candidates, prefer_ids=prefer_ids)
         if not eligible:
             if switch_target and aim_active:
                 self._clear_strict_lock_state()
@@ -930,7 +987,10 @@ class TargetSelector:
                     box_x=attached_head.x,
                     box_y=attached_head.y,
                 )
-                alias_map[id(cand_obj)] = {t for t in (body.track_id, attached_head.track_id) if t is not None}
+                als = {t for t in (body.track_id, attached_head.track_id) if t is not None}
+                als |= merged_aliases.get(body.index, set())
+                als |= merged_aliases.get(attached_head.index, set())
+                alias_map[id(cand_obj)] = als
                 body_box_map[id(cand_obj)] = body.xyxy
                 aim_candidates.append(cand_obj)
             elif (
@@ -963,6 +1023,9 @@ class TargetSelector:
                     box_x=hx,
                     box_y=hy,
                 )
+                als = ({body.track_id} if body.track_id is not None else set()) | merged_aliases.get(body.index, set())
+                if als:
+                    alias_map[id(cand_obj)] = als
                 body_box_map[id(cand_obj)] = body.xyxy
                 aim_candidates.append(cand_obj)
             elif eff_bone == "head_only":
@@ -986,6 +1049,9 @@ class TargetSelector:
                     box_x=body.x,
                     box_y=aim_y,
                 )
+                als = ({body.track_id} if body.track_id is not None else set()) | merged_aliases.get(body.index, set())
+                if als:
+                    alias_map[id(cand_obj)] = als
                 body_box_map[id(cand_obj)] = body.xyxy
                 aim_candidates.append(cand_obj)
             else:
@@ -1007,6 +1073,9 @@ class TargetSelector:
                     box_x=body.x,
                     box_y=body.y,
                 )
+                als = ({body.track_id} if body.track_id is not None else set()) | merged_aliases.get(body.index, set())
+                if als:
+                    alias_map[id(cand_obj)] = als
                 body_box_map[id(cand_obj)] = body.xyxy
                 aim_candidates.append(cand_obj)
 
@@ -1014,25 +1083,27 @@ class TargetSelector:
             for head in heads:
                 if head.index not in used_heads and not _head_belongs_to_any_body(head, bodies):
                     aim_y = head.y + head_y_offset * head.h
-                    aim_candidates.append(
-                        Candidate(
-                            index=head.index,
-                            x=head.x,
-                            y=aim_y,
-                            w=head.w,
-                            h=head.h,
-                            cls=head.cls,
-                            confidence=head.confidence,
-                            track_id=head.track_id,
-                            xyxy=head.xyxy,
-                            visible=head.visible,
-                            occluded_by=head.occluded_by,
-                            hits=head.hits,
-                            aim_part="head",
-                            box_x=head.x,
-                            box_y=head.y,
-                        )
+                    cand_h = Candidate(
+                        index=head.index,
+                        x=head.x,
+                        y=aim_y,
+                        w=head.w,
+                        h=head.h,
+                        cls=head.cls,
+                        confidence=head.confidence,
+                        track_id=head.track_id,
+                        xyxy=head.xyxy,
+                        visible=head.visible,
+                        occluded_by=head.occluded_by,
+                        hits=head.hits,
+                        aim_part="head",
+                        box_x=head.x,
+                        box_y=head.y,
                     )
+                    als_h = ({head.track_id} if head.track_id is not None else set()) | merged_aliases.get(head.index, set())
+                    if als_h:
+                        alias_map[id(cand_h)] = als_h
+                    aim_candidates.append(cand_h)
 
         for h in hideouts:
             aim_y = h.y - c.body_y_offset * h.h
@@ -1261,8 +1332,8 @@ class TargetSelector:
                                 if lock.forbidden_boxes
                                 else float("inf")
                             )
-                            bystander_gate = max(36.0, min(cw, ch) * 1.15)
-                            if is_known_tid or (lock.forbidden_boxes and d_other <= bystander_gate and d_other < d_anchor * 0.65):
+                            bystander_gate = max(48.0, max(cw, ch) * 1.15, max(0.0, ts - lock.last_seen_at) * 420.0)
+                            if is_known_tid or (lock.forbidden_boxes and d_other <= bystander_gate and d_other < d_anchor * 0.85):
                                 updated_fb.append((ccx, ccy, cw, ch))
                                 for tid in als:
                                     lock.forbidden_track_ids.add(tid)

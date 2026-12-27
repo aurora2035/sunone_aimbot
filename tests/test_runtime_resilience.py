@@ -2185,6 +2185,161 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
         self.assertEqual(res.boxes.xyxy.shape[1], 4)
         self.assertIn("inference", res.speed)
 
+    def test_duplicate_suppression_prefers_locked_and_tracker_handles_size_jump(self):
+        from logic.tracking import SimpleTracker
+
+        # 1. SimpleTracker keeps same ID when box jumps from partial occlusion to full body with high overlap.
+        tr = SimpleTracker(iou_threshold=0.25, max_age_ms=350.0)
+        b_full = np.array([[180.0, 110.0, 230.0, 240.0]], dtype=np.float32)  # 50x130=6500
+        ids1 = tr.update(b_full, [0], [0.90], now=1.000)
+        b_part = np.array([[186.0, 112.0, 224.0, 158.0]], dtype=np.float32)  # 38x46=1748 (ratio 0.27, high ov_min ~0.95)
+        ids2 = tr.update(b_part, [0], [0.85], now=1.016)
+        b_full2 = np.array([[181.0, 111.0, 231.0, 241.0]], dtype=np.float32)  # ratio 3.72x back to full body
+        ids3 = tr.update(b_full2, [0], [0.88], now=1.032)
+        self.assertEqual(ids1, ids2)
+        self.assertEqual(ids2, ids3)
+
+        # 2. TargetSelector duplicate suppression keeps locked target & completeness even when a split fragment scores +0.01 higher conf.
+        sel = TargetSelector(SelectorConfig(
+            center_x=208.0, center_y=208.0, capture_width=416, capture_height=416,
+            target_lock_mode="sticky", head_hold_ms=180.0,
+        ))
+        main_body = Candidate(0, x=205.0, y=175.0, w=50.0, h=130.0, cls=0, confidence=0.50, track_id=110, xyxy=(180.0, 110.0, 230.0, 240.0))
+        main_head = Candidate(1, x=205.0, y=132.0, w=16.0, h=16.0, cls=1, confidence=0.45, track_id=111, xyxy=(197.0, 124.0, 213.0, 140.0))
+        c1 = sel.select([main_body, main_head], now=2.000, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(c1)
+        lock_id = c1.lock_id
+
+        # Next frame: overlapping torso split fragment (no head) ticks up 0.01 conf higher than locked full body!
+        main_body2 = Candidate(0, x=205.0, y=175.0, w=50.0, h=130.0, cls=0, confidence=0.49, track_id=110, xyxy=(180.0, 110.0, 230.0, 240.0))
+        frag_body2 = Candidate(2, x=202.0, y=172.0, w=40.0, h=100.0, cls=0, confidence=0.51, track_id=112, xyxy=(182.0, 122.0, 222.0, 222.0))
+        main_head2 = Candidate(1, x=205.0, y=132.0, w=16.0, h=16.0, cls=1, confidence=0.45, track_id=111, xyxy=(197.0, 124.0, 213.0, 140.0))
+        c2 = sel.select([frag_body2, main_body2, main_head2], now=2.012, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(c2)
+        self.assertEqual(c2.lock_id, lock_id)
+        self.assertAlmostEqual(c2.y, main_head2.y, delta=1.5)
+
+    def test_strict_hold_blocks_bystander_reacquire_hijack(self):
+        sel = TargetSelector(SelectorConfig(
+            center_x=208.0, center_y=208.0, capture_width=416, capture_height=416,
+            target_lock_mode="sticky", lost_grace_ms=40.0,
+        ))
+        a1 = Candidate(0, x=195.0, y=180.0, w=44.0, h=110.0, cls=0, confidence=0.88, track_id=232, xyxy=(173.0, 125.0, 217.0, 235.0))
+        b1 = Candidate(1, x=96.0, y=180.0, w=42.0, h=106.0, cls=0, confidence=0.82, track_id=231, xyxy=(75.0, 127.0, 117.0, 233.0))
+        c1 = sel.select([a1, b1], now=5.000, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(c1)
+        self.assertEqual(c1.track_id, 232)
+        lock_id = c1.lock_id
+
+        # Locked A (track 232) drops out while bystander B (track 231) shifts right and re-IDs as brand-new ID 235.
+        # B's new box is closer to B's own forbidden zone (~44px) than to A's anchor (~65px) with zero IoU -> MUST be blocked!
+        b_new = Candidate(0, x=130.0, y=180.0, w=42.0, h=106.0, cls=0, confidence=0.90, track_id=235, xyxy=(109.0, 127.0, 151.0, 233.0))
+        c_drop = sel.select([b_new], now=5.060, aim_active=True, strict_lock=True)
+        self.assertIsNone(c_drop)
+
+        # True A reappears cleanly with track_id=232 -> still owned and recovered immediately!
+        a_back = Candidate(0, x=197.0, y=180.0, w=44.0, h=110.0, cls=0, confidence=0.86, track_id=232, xyxy=(175.0, 125.0, 219.0, 235.0))
+        c_rec = sel.select([a_back, b_new], now=5.075, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(c_rec)
+        self.assertEqual(c_rec.track_id, 232)
+        self.assertEqual(c_rec.lock_id, lock_id)
+
+    def test_team_filter_rejects_static_props_hud_and_viewmodel_without_hurting_enemies(self):
+        from logic.team_filter import filter_ally_and_viewmodel_with_reasons
+
+        img = np.full((416, 416, 3), 24, dtype=np.uint8)
+        # Box 3: real enemy silhouette with bright red OW2 outline ring -> MUST be kept!
+        # BGR bright red (0, 20, 245) around enemy perimeter
+        img[138:224, 198:201] = (15, 20, 245)
+        img[138:224, 229:232] = (15, 20, 245)
+        img[138:141, 198:232] = (15, 20, 245)
+
+        boxes = np.array([
+            [120.0, 100.0, 136.0, 196.0],   # 0: narrow vertical pole (bw=16, aspect=6.0), conf=0.38 -> prop_hud
+            [100.0, 0.0, 190.0, 26.0],      # 1: top-border flat HUD bar (y1=0, aspect=0.289), conf=0.40 -> prop_hud
+            [0.0, 340.0, 92.0, 415.0],      # 2: bottom-corner gun stub (touches bottom, conf=0.35) -> viewmodel
+            [198.0, 138.0, 232.0, 224.0],   # 3: true red-outlined enemy -> kept
+        ], dtype=np.float32)
+        classes = np.array([0, 0, 0, 0], dtype=np.int32)
+        confs = np.array([0.38, 0.40, 0.35, 0.65], dtype=np.float32)
+
+        reasons = filter_ally_and_viewmodel_with_reasons(
+            boxes, classes, img, mode="ow2_enemy_red", confidences=confs, now=1.0
+        )
+        self.assertEqual(reasons.get(0), "prop_hud")
+        self.assertEqual(reasons.get(1), "prop_hud")
+        self.assertEqual(reasons.get(2), "viewmodel")
+        self.assertNotIn(3, reasons)
+
+    def test_high_fps_stability_and_auto_recoil_smith_isolation(self):
+        # 1. 100 FPS tracking with 1.2px YOLO jitter keeps eff_gain_scale calm and est_lag_s bounded.
+        p_hf = AimParameters(
+            mode="angular", yaw_deg_per_count=0.0066, sensitivity=15.0,
+            horizontal_fov_deg=103.0, monitor_width=2560, monitor_height=1440,
+            capture_width=416, capture_height=416, smoothing=0.70,
+            input_lag_ms=8.0, meas_noise_px=1.2, prediction_frames=2.0,
+            lock_strength=0.90,
+        )
+        ctrl_hf = AimController(p_hf)
+        cam_x = 0.0
+        cam_y = 0.0
+        dt = 0.010  # 100 FPS
+        jitter_seq = [1.1, -1.0, 0.8, -1.2, 0.6, -0.7, 1.0, -0.9]
+        for i in range(40):
+            t_cap = 1.0 + i * dt
+            wx = 20.0 * (i * dt)
+            rx = wx - cam_x
+            ox, oy = ctrl_hf.angle_to_pixel_offset(rx, 0.0)
+            jx = jitter_seq[i % len(jitter_seq)]
+            jy = -0.5 * jitter_seq[(i + 2) % len(jitter_seq)]
+            out = ctrl_hf.process(208.0 + ox + jx, 208.0 + oy + jy, 1, timestamp=t_cap, sent_time=t_cap + 0.003, active=True)
+            cam_x += out.move_x / ctrl_hf._counts_per_deg_x
+            cam_y += out.move_y / ctrl_hf._counts_per_deg_y
+        self.assertLess(ctrl_hf.eff_gain_scale, 1.15)
+        self.assertLess(ctrl_hf.est_lag_s, 0.025)
+
+        # 2. Auto-recoil: respects delay & max_time, pulls +Y counts cleanly without polluting Smith camera_angle_y.
+        p_ar = AimParameters(
+            mode="angular", yaw_deg_per_count=0.0066, sensitivity=15.0,
+            horizontal_fov_deg=103.0, monitor_width=2560, monitor_height=1440,
+            capture_width=416, capture_height=416, smoothing=0.65,
+            auto_recoil=True, recoil_pitch_deg_s=10.0, recoil_yaw_deg_s=0.0,
+            recoil_delay_ms=40.0, recoil_max_time_ms=160.0, recoil_adaptive=True,
+        )
+        ctrl_ar = AimController(p_ar)
+        t0 = 10.0
+        # Target centered at crosshair -> aim_move is 0; all emitted Y must come purely from auto-recoil!
+        o_start = ctrl_ar.process(208.0, 208.0, 9, timestamp=t0, active=True, firing=True)
+        o_delay = ctrl_ar.process(208.0, 208.0, 9, timestamp=t0 + 0.025, active=True, firing=True)
+        self.assertEqual(o_start.move_y, 0)
+        self.assertEqual(o_delay.move_y, 0)
+
+        recoil_sum_y = 0
+        for step_idx in range(1, 10):
+            ts = t0 + 0.040 + step_idx * 0.010
+            oy = ctrl_ar.process(208.0, 208.0, 9, timestamp=ts, active=True, firing=True)
+            recoil_sum_y += oy.move_y
+        # 90ms @ 10 deg/s = 0.90 deg -> ~9 counts downward (+Y)
+        self.assertGreater(recoil_sum_y, 5)
+        self.assertAlmostEqual(ctrl_ar.camera_angle_y, 0.0, places=6)
+
+        # Rollback of a recoil-only frame does not drive camera_angle_y negative.
+        o_pre_rb = ctrl_ar.process(208.0, 208.0, 9, timestamp=t0 + 0.145, active=True, firing=True)
+        self.assertGreater(o_pre_rb.move_y, 0)
+        ctrl_ar.rollback_camera(o_pre_rb.move_x, o_pre_rb.move_y)
+        self.assertAlmostEqual(ctrl_ar.camera_angle_y, 0.0, places=6)
+
+        # Past max_time_ms (160ms): stops emitting extra recoil counts.
+        o_cap = ctrl_ar.process(208.0, 208.0, 9, timestamp=t0 + 0.220, active=True, firing=True)
+        self.assertEqual(o_cap.move_y, 0)
+
+        # Release fire and re-fire with no target via step_recoil_only: respects delay again cleanly.
+        ctrl_ar.process(208.0, 208.0, 9, timestamp=t0 + 0.240, active=True, firing=False)
+        r0 = ctrl_ar.step_recoil_only(timestamp=t0 + 0.300, firing=True, active=True)
+        self.assertEqual(r0.move_y, 0)
+        r1 = ctrl_ar.step_recoil_only(timestamp=t0 + 0.355, firing=True, active=True)
+        self.assertGreater(r1.move_y, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -343,11 +343,13 @@ class MouseThread:
     def _is_firing_active(self, shooting_state: bool) -> bool:
         if shooting_state:
             return True
-        if float(getattr(cfg, "aim_recoil_y_damp", 0.0) or 0.0) <= 0.0:
+        recoil_on = bool(getattr(cfg, "aim_auto_recoil", False))
+        damp_on = float(getattr(cfg, "aim_recoil_y_damp", 0.0) or 0.0) > 0.0
+        if not recoil_on and not damp_on:
             return False
         return bool(self._is_key_pressed("LeftMouseButton"))
 
-    def notify_no_target(self, timestamp=None, grace_ms=None) -> bool:
+    def notify_no_target(self, timestamp=None, grace_ms=None, allow_recoil: bool = True) -> bool:
         """Forget target identity once missing longer than the grace window.
 
         Returns True while still inside the dropout grace hold window.
@@ -356,43 +358,70 @@ class MouseThread:
         self.last_dispatch_info = {}
         now = time.perf_counter() if timestamp is None else float(timestamp)
         eff_grace = float(getattr(cfg, "aim_lost_grace_ms", 80.0)) if grace_ms is None else float(grace_ms)
+        aim_active = self.is_aim_active()
+        ads_active = self._is_ads_active() if aim_active else False
+        shooting_state = self.get_shooting_key_state() if aim_active else False
+        auto_recoil_on = bool(getattr(cfg, "aim_auto_recoil", False))
+        firing_active = (allow_recoil and aim_active and auto_recoil_on and self._is_firing_active(shooting_state))
         if (
-            self.is_aim_active()
+            aim_active
             and self._last_target_seen_at is not None
             and eff_grace > 0.0
             and (now - self._last_target_seen_at) * 1000.0 <= eff_grace
         ):
-            ads_active = self._is_ads_active()
             coast_out = self.controller.coast(
                 timestamp=now,
                 sent_time=time.perf_counter(),
                 active=True,
                 ads_active=ads_active,
+                firing=firing_active,
             )
+            if coast_out.move_x == 0 and coast_out.move_y == 0 and firing_active:
+                coast_out = self.controller.step_recoil_only(
+                    timestamp=now,
+                    firing=True,
+                    active=True,
+                    ads_active=ads_active,
+                )
             if coast_out.move_x != 0 or coast_out.move_y != 0:
-                shooting_state = self.get_shooting_key_state()
                 lock_track_state = self.get_lock_track_key_state()
                 dispatched = self.move_mouse(
                     coast_out.move_x,
                     coast_out.move_y,
-                    bool(shooting_state or lock_track_state),
+                    bool(shooting_state or lock_track_state or firing_active),
                 )
                 if not dispatched:
                     self.controller.rollback_camera(coast_out.move_x, coast_out.move_y)
                 else:
                     self.last_aim_output = coast_out
-                    cpd_x = self.controller._last_eff_cpd_x or (
-                        self.controller._counts_per_deg_x / max(self.controller.eff_gain_scale, 1e-6)
-                    )
-                    cpd_y = self.controller._last_eff_cpd_y or (
-                        self.controller._counts_per_deg_y / max(self.controller.eff_gain_scale, 1e-6)
-                    )
-                    self._recent_tracker_moves.append((now, coast_out.move_x / cpd_x, coast_out.move_y / cpd_y))
+                    aim_mx = coast_out.move_x - getattr(self.controller, "_last_recoil_move_x", 0)
+                    aim_my = coast_out.move_y - getattr(self.controller, "_last_recoil_move_y", 0)
+                    if aim_mx != 0 or aim_my != 0:
+                        cpd_x = self.controller._last_eff_cpd_x or (
+                            self.controller._counts_per_deg_x / max(self.controller.eff_gain_scale, 1e-6)
+                        )
+                        cpd_y = self.controller._last_eff_cpd_y or (
+                            self.controller._counts_per_deg_y / max(self.controller.eff_gain_scale, 1e-6)
+                        )
+                        self._recent_tracker_moves.append((now, aim_mx / cpd_x, aim_my / cpd_y))
             return True
         self._last_target_seen_at = None
         self._recent_tracker_moves.clear()
         self.bScope = False
-        self.controller.clear_target()
+        self.controller.clear_target(keep_recoil=firing_active)
+        if firing_active:
+            rec_out = self.controller.step_recoil_only(
+                timestamp=now,
+                firing=True,
+                active=True,
+                ads_active=ads_active,
+            )
+            if rec_out.move_x != 0 or rec_out.move_y != 0:
+                dispatched = self.move_mouse(rec_out.move_x, rec_out.move_y, True)
+                if not dispatched:
+                    self.controller.rollback_camera(rec_out.move_x, rec_out.move_y)
+                else:
+                    self.last_aim_output = rec_out
         return False
 
     def consume_tracker_camera_shift_px(self, timestamp=None) -> tuple[float, float]:
@@ -499,13 +528,16 @@ class MouseThread:
             self.visualize_history(output.predicted_x, output.predicted_y)
 
         if aim_active:
-            dispatched = self.move_mouse(output.move_x, output.move_y, bool(shooting_state or lock_track_state))
+            dispatched = self.move_mouse(output.move_x, output.move_y, bool(shooting_state or lock_track_state or firing_active))
             if not dispatched:
                 self.controller.rollback_camera(output.move_x, output.move_y)
-            elif output.move_x != 0 or output.move_y != 0:
-                eff_cpd_x = self.controller._counts_per_deg_x / max(self.controller.eff_gain_scale, 1e-6)
-                eff_cpd_y = self.controller._counts_per_deg_y / max(self.controller.eff_gain_scale, 1e-6)
-                self._recent_tracker_moves.append((cap_time, output.move_x / eff_cpd_x, output.move_y / eff_cpd_y))
+            else:
+                aim_mx = output.move_x - getattr(self.controller, "_last_recoil_move_x", 0)
+                aim_my = output.move_y - getattr(self.controller, "_last_recoil_move_y", 0)
+                if aim_mx != 0 or aim_my != 0:
+                    eff_cpd_x = self.controller._counts_per_deg_x / max(self.controller.eff_gain_scale, 1e-6)
+                    eff_cpd_y = self.controller._counts_per_deg_y / max(self.controller.eff_gain_scale, 1e-6)
+                    self._recent_tracker_moves.append((cap_time, aim_mx / eff_cpd_x, aim_my / eff_cpd_y))
         else:
             self._recent_tracker_moves.clear()
             self.last_dispatch_info = {
