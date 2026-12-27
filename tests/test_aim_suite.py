@@ -1965,6 +1965,8 @@ class TestAuditRegressionFixes(unittest.TestCase):
                 cfg.aim_game_profile,
                 cfg.aim_tracker_required,
                 cfg.circle_capture,
+                cfg.detection_window_width,
+                cfg.detection_window_height,
             )
             with tempfile.TemporaryDirectory() as td:
                 try:
@@ -1984,6 +1986,8 @@ class TestAuditRegressionFixes(unittest.TestCase):
                     cfg.aim_game_profile = "off"
                     cfg.aim_tracker_required = False
                     cfg.circle_capture = False
+                    cfg.detection_window_width = 320
+                    cfg.detection_window_height = 320
 
                     with (
                         patch.object(mouse_mod, "detect_foreground_game", return_value=None),
@@ -2088,6 +2092,8 @@ class TestAuditRegressionFixes(unittest.TestCase):
                         cfg.aim_game_profile,
                         cfg.aim_tracker_required,
                         cfg.circle_capture,
+                        cfg.detection_window_width,
+                        cfg.detection_window_height,
                     ) = orig_vals
         finally:
             sys.modules.pop("logic.frame_parser", None)

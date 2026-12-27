@@ -23,7 +23,8 @@ from logic.config_watcher import cfg
 from logic.checks import run_checks
 from logic.logger import logger
 from logic.platform import ensure_windows_dpi_awareness
-from logic.trt_detector import NativeTRTDetector, inspect_engine_input_hw
+from logic.trt_detector import NativeTRTDetector, inspect_engine_input_hw, _FastBoxes, _FastResult
+import numpy as np
 
 
 def _device_name() -> str:
@@ -83,6 +84,119 @@ def perform_detection(model, image):
         return next(iter(results), None)
     except TypeError:
         return results
+
+
+def _merge_distant_zoom_detections(model, image):
+    """Run primary detection and conditionally invoke a 2.2x center crop pass for tiny/distant heads."""
+    primary = perform_detection(model, image)
+    if not bool(getattr(cfg, "aim_distant_zoom", False)):
+        return primary
+    if image is None or not isinstance(image, np.ndarray) or image.ndim < 2:
+        return primary
+    h, w = int(image.shape[0]), int(image.shape[1])
+    if h < 480 or w < 480:
+        return primary
+
+    # Parse primary boxes quickly
+    p_xyxy = np.zeros((0, 4), dtype=np.float32)
+    p_cls = np.zeros((0,), dtype=np.int64)
+    p_conf = np.zeros((0,), dtype=np.float32)
+    if primary is not None and getattr(primary, "boxes", None) is not None:
+        bx = primary.boxes
+        xy = bx.xyxy.detach().cpu().numpy() if hasattr(bx.xyxy, "detach") else np.asarray(bx.xyxy)
+        cl = bx.cls.detach().cpu().numpy() if hasattr(bx.cls, "detach") else np.asarray(bx.cls)
+        cf = bx.conf.detach().cpu().numpy() if hasattr(bx.conf, "detach") else np.asarray(bx.conf)
+        p_xyxy = np.asarray(xy, dtype=np.float32).reshape(-1, 4)
+        p_cls = np.asarray(cl, dtype=np.int64).reshape(-1)
+        p_conf = np.asarray(cf, dtype=np.float32).reshape(-1)
+
+    cx0, cy0 = w * 0.5, h * 0.5
+    crop_half = 144  # 288x288 central window -> ~2.22x magnification at 640px
+    x1c = max(0, int(round(cx0 - crop_half)))
+    y1c = max(0, int(round(cy0 - crop_half)))
+    x2c = min(w, x1c + crop_half * 2)
+    y2c = min(h, y1c + crop_half * 2)
+    if x2c - x1c < 128 or y2c - y1c < 128:
+        return primary
+
+    # Skip second pass when a crisp high-confidence head already sits in the central zone
+    # OR all center targets are close-range large foreground boxes.
+    has_good_center_head = False
+    has_large_close_body = False
+    for i in range(len(p_xyxy)):
+        bx1, by1, bx2, by2 = p_xyxy[i]
+        bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+        if not (x1c <= bcx <= x2c and y1c <= bcy <= y2c):
+            continue
+        bh = float(by2 - by1)
+        if int(p_cls[i]) == 1 and float(p_conf[i]) >= 0.28:
+            has_good_center_head = True
+            break
+        if int(p_cls[i]) == 0 and bh >= 120.0:
+            has_large_close_body = True
+    if has_good_center_head or (has_large_close_body and len(p_xyxy) >= 1):
+        return primary
+
+    crop = image[y1c:y2c, x1c:x2c]
+    zoom_res = perform_detection(model, crop)
+    if zoom_res is None or getattr(zoom_res, "boxes", None) is None:
+        return primary
+    zb = zoom_res.boxes
+    z_xy = zb.xyxy.detach().cpu().numpy() if hasattr(zb.xyxy, "detach") else np.asarray(zb.xyxy)
+    z_cl = zb.cls.detach().cpu().numpy() if hasattr(zb.cls, "detach") else np.asarray(zb.cls)
+    z_cf = zb.conf.detach().cpu().numpy() if hasattr(zb.conf, "detach") else np.asarray(zb.conf)
+    z_xyxy = np.asarray(z_xy, dtype=np.float32).reshape(-1, 4)
+    z_cls = np.asarray(z_cl, dtype=np.int64).reshape(-1)
+    z_conf = np.asarray(z_cf, dtype=np.float32).reshape(-1)
+    if len(z_xyxy) == 0:
+        return primary
+
+    cw, ch = float(x2c - x1c), float(y2c - y1c)
+    add_xyxy, add_cls, add_conf = [], [], []
+    for i in range(len(z_xyxy)):
+        zx1, zy1, zx2, zy2 = (float(v) for v in z_xyxy[i])
+        zw, zh = zx2 - zx1, zy2 - zy1
+        if zw < 3.0 or zh < 3.0:
+            continue
+        # Ignore giant crop-clipped edges; keep genuine distant bodies/heads inside crop.
+        if (zx1 <= 2.0 or zy1 <= 2.0 or zx2 >= cw - 2.0 or zy2 >= ch - 2.0) and max(zw, zh) > 36.0:
+            continue
+        gx1, gy1, gx2, gy2 = zx1 + x1c, zy1 + y1c, zx2 + x1c, zy2 + y1c
+        g_area = max(1e-6, (gx2 - gx1) * (gy2 - gy1))
+        dup = False
+        for j in range(len(p_xyxy)):
+            if int(p_cls[j]) != int(z_cls[i]):
+                continue
+            ix1 = max(gx1, float(p_xyxy[j, 0]))
+            iy1 = max(gy1, float(p_xyxy[j, 1]))
+            ix2 = min(gx2, float(p_xyxy[j, 2]))
+            iy2 = min(gy2, float(p_xyxy[j, 3]))
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter <= 0.0:
+                continue
+            p_area = max(1e-6, float((p_xyxy[j, 2] - p_xyxy[j, 0]) * (p_xyxy[j, 3] - p_xyxy[j, 1])))
+            if inter / (g_area + p_area - inter) >= 0.42:
+                dup = True
+                break
+        if not dup:
+            add_xyxy.append([gx1, gy1, gx2, gy2])
+            add_cls.append(int(z_cls[i]))
+            add_conf.append(float(z_conf[i]))
+
+    if not add_xyxy:
+        return primary
+
+    m_xyxy = np.vstack([p_xyxy, np.asarray(add_xyxy, dtype=np.float32)]) if len(p_xyxy) else np.asarray(add_xyxy, dtype=np.float32)
+    m_cls = np.concatenate([p_cls, np.asarray(add_cls, dtype=np.int64)]) if len(p_cls) else np.asarray(add_cls, dtype=np.int64)
+    m_conf = np.concatenate([p_conf, np.asarray(add_conf, dtype=np.float32)]) if len(p_conf) else np.asarray(add_conf, dtype=np.float32)
+    spd = dict(getattr(primary, "speed", {}) or {})
+    z_spd = getattr(zoom_res, "speed", {}) or {}
+    if z_spd:
+        spd["inference"] = float(spd.get("inference", 0.0)) + float(z_spd.get("inference", 0.0))
+    return _FastResult(
+        boxes=_FastBoxes(xyxy=m_xyxy, cls=m_cls, conf=m_conf),
+        speed=spd,
+    )
 
 
 def _can_rebuild_engine(model_path: str) -> str | None:
@@ -315,7 +429,7 @@ def init():
                 continue
 
             infer_start = time.perf_counter()
-            result = perform_detection(model, image)
+            result = _merge_distant_zoom_detections(model, image)
             infer_done = time.perf_counter()
 
             # Use the frame capture timestamp, not the post-inference time, so the

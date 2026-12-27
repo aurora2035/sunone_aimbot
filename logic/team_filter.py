@@ -242,6 +242,107 @@ def _is_cs2_ally_overhead(image_bgr: np.ndarray, box_xyxy: Sequence[float]) -> b
     return False
 
 
+def _yellow_wallhack_ally_check(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str) -> bool:
+    """Detect OW2 critical/healing behind-wall teammates glowing yellow with orange chevron / pink '+' badge."""
+    if mode not in {"ow2_enemy_red", "ow2_enemy_purple", "generic_ally"}:
+        return False
+    img_h, img_w = image_bgr.shape[:2]
+    x1, y1, x2, y2 = (float(v) for v in box_xyxy)
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    cx = 0.5 * (x1 + x2)
+
+    in_x1 = max(0, int(round(x1 + 0.12 * bw)))
+    in_x2 = min(img_w, int(round(x2 - 0.12 * bw)))
+    in_y1 = max(0, int(round(y1 + 0.08 * bh)))
+    in_y2 = min(img_h, int(round(y2 - 0.08 * bh)))
+    if in_x2 - in_x1 < 8 or in_y2 - in_y1 < 10:
+        return False
+
+    tor = image_bgr[in_y1:in_y2, in_x1:in_x2]
+    tor_area = int(tor.shape[0] * tor.shape[1])
+    if tor_area <= 0:
+        return False
+    hue, maxc, diff = _bgr_to_hsv_masks(tor)
+    b = tor[..., 0].astype(np.int16, copy=False)
+    g = tor[..., 1].astype(np.int16, copy=False)
+    r = tor[..., 2].astype(np.int16, copy=False)
+    yellow_mask = (maxc >= 165.0) & (diff >= 55.0) & (hue >= 32.0) & (hue <= 74.0) & (r >= b + 45) & (g >= b + 40)
+    yellow_px = int(np.count_nonzero(yellow_mask))
+    if yellow_px < max(36, int(tor_area * 0.14)):
+        return False
+
+    # Require zero enemy crimson outline on outer perimeter rim (prevents matching yellow skins in combat).
+    e_rim = 0
+    rim_x = max(2, min(8, int(round(0.10 * bw))))
+    rim_y = max(2, min(8, int(round(0.08 * bh))))
+    bx1, bx2 = max(0, int(round(x1 - 2))), min(img_w, int(round(x2 + 2)))
+    by1, by2 = max(0, int(round(y1 - 2))), min(img_h, int(round(y2 + 2)))
+    if bx2 - bx1 > 6 and by2 - by1 > 6:
+        for sl in (
+            image_bgr[by1:min(by2, by1 + rim_y), bx1:bx2],
+            image_bgr[by1:by2, bx1:min(bx2, bx1 + rim_x)],
+            image_bgr[by1:by2, max(bx1, bx2 - rim_x):bx2],
+        ):
+            er, _ = _count_enemy_ally_pixels(sl, mode)
+            e_rim += _suppress_painted_wall_red(sl, er)
+    if e_rim > 14:
+        return False
+
+    oh_x1 = max(0, int(round(cx - max(14.0, 0.45 * bw))))
+    oh_x2 = min(img_w, int(round(cx + max(14.0, 0.45 * bw))))
+    oh_y1 = max(0, int(round(y1 - max(18.0, 0.35 * bh))))
+    oh_y2 = min(img_h, int(round(y1 + 4.0)))
+    oh_yel = 0
+    if oh_x2 > oh_x1 and oh_y2 > oh_y1:
+        oh_sl = image_bgr[oh_y1:oh_y2, oh_x1:oh_x2]
+        h_o, mc_o, df_o = _bgr_to_hsv_masks(oh_sl)
+        bo = oh_sl[..., 0].astype(np.int16, copy=False)
+        go = oh_sl[..., 1].astype(np.int16, copy=False)
+        ro = oh_sl[..., 2].astype(np.int16, copy=False)
+        oh_yel = int(np.count_nonzero((mc_o >= 145.0) & (df_o >= 50.0) & (h_o >= 18.0) & (h_o <= 66.0) & (ro >= bo + 42) & (go >= bo + 18)))
+
+    return oh_yel >= 8 or yellow_px >= max(100, int(tor_area * 0.26))
+
+
+def _has_verified_ow2_enemy_cue(image_bgr: np.ndarray, xyxy: Sequence[float], mode: str, *, is_head: bool) -> bool:
+    """Confirm low-confidence (< 0.20) distant candidates exhibit crisp enemy HP bar/name/outline pixels."""
+    img_h, img_w = image_bgr.shape[:2]
+    x1, y1, x2, y2 = (float(v) for v in xyxy)
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    cx = 0.5 * (x1 + x2)
+
+    reach = min(42.0, max(16.0, 2.2 * bh)) if is_head else min(44.0, max(16.0, 0.70 * bh))
+    hw_scan = max(14.0, 1.4 * bw) if is_head else max(16.0, 0.75 * bw)
+    ox1 = max(0, int(round(cx - hw_scan)))
+    ox2 = min(img_w, int(round(cx + hw_scan)))
+    oy1 = max(0, int(round(y1 - reach)))
+    oy2 = min(img_h, int(round(y1 + max(4.0, 0.12 * bh))))
+
+    e_bar, a_bar = 0, 0
+    if ox2 > ox1 and oy2 > oy1:
+        sl = image_bgr[oy1:oy2, ox1:ox2]
+        e_bar, a_bar = _count_enemy_ally_pixels(sl, mode)
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            e_bar = _suppress_painted_wall_red(sl, e_bar)
+    if a_bar > max(10, e_bar):
+        return False
+    if e_bar >= 4 and e_bar >= max(4, a_bar * 2):
+        return True
+
+    bx1, bx2 = max(0, int(round(x1 - 2))), min(img_w, int(round(x2 + 2)))
+    by1, by2 = max(0, int(round(y1 - 2))), min(img_h, int(round(y2 + 2)))
+    if bx2 > bx1 and by2 > by1:
+        roi = image_bgr[by1:by2, bx1:bx2]
+        e_in, a_in = _count_enemy_ally_pixels(roi, mode)
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            e_in = _suppress_painted_wall_red(roi, e_in)
+        if e_in >= 6 and e_in >= max(6, a_in * 2):
+            return True
+    return False
+
+
 def _has_ow2_center_ally_plate(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str) -> bool:
     """Detect central cyan ally name/chevron + white HP bar even when a side UI diamond (e.g. Escort P) floats nearby."""
     img_h, img_w = image_bgr.shape[:2]
@@ -445,6 +546,10 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
                 or (glow_area > 0 and glow_px >= max(80, int(glow_area * 0.40)) and glow_px >= (e_oh + e_edge) * 6)
             ):
                 return "ally"
+
+    # 3b. Critical/healing behind-wall teammate glowing bright yellow + orange chevron / pink '+' icon.
+    if bh >= 16.0 and e_oh <= 4 and _yellow_wallhack_ally_check(image_bgr, box_xyxy, mode):
+        return "ally"
 
     # Strong non-sky overhead teammate nameplate/chevron overrides red-costume trims
     # unless crisp overhead enemy HP pixels AND strong enemy red outline indicate a real enemy
@@ -1235,6 +1340,37 @@ def filter_ally_and_viewmodel_with_reasons(
                     for hi in owned_heads.get(pi, ()):
                         reasons.setdefault(hi, "ally_occluded")
                     break
+
+    # 8. Distant low-confidence (< 0.20) visual verification: keep tiny/occluded distant targets
+    #    that show real enemy red nameplate / HP bar / crisp outline cues; drop unverified props.
+    if has_image and mode.startswith("ow2_") and confidences is not None:
+        for i in range(n):
+            if i in reasons or i >= len(confidences):
+                continue
+            try:
+                c_val = float(confidences[i])
+            except (TypeError, ValueError):
+                continue
+            if c_val >= 0.20:
+                continue
+            cls_i = int(classes[i])
+            if cls_i == player_class:
+                has_kept_head = any(hi not in reasons for hi in owned_heads.get(i, ()))
+                verified = (
+                    body_status.get(i) == "enemy"
+                    or has_kept_head
+                    or _has_verified_ow2_enemy_cue(image_bgr, boxes_xyxy[i], mode, is_head=False)
+                )
+                if not verified:
+                    reasons[i] = "low_conf_unverified"
+                    for hi in owned_heads.get(i, ()):
+                        reasons.setdefault(hi, "low_conf_unverified")
+            elif cls_i == head_class:
+                owner = head_owner.get(i, -1)
+                if owner >= 0 and owner not in reasons:
+                    continue
+                if not _has_verified_ow2_enemy_cue(image_bgr, boxes_xyxy[i], mode, is_head=True):
+                    reasons[i] = "low_conf_unverified"
 
     return reasons
 

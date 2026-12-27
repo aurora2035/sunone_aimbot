@@ -49,10 +49,12 @@ def Warnings():
     # Capture
     if cfg.capture_fps > 144:
         logger.warning("A large number of frames per second can affect the behavior of automatic aiming. (Shaking).")
-    if cfg.detection_window_width >= 600:
-        logger.warning("The object detector window is more than 600 pixels wide, and a large object detector window can have a bad effect on performance.")
-    if cfg.detection_window_height >= 600:
-        logger.warning("The object detector window is more than 600 pixels in height, a large object detector window can have a bad effect on performance.")
+    is_native_640 = str(getattr(cfg, "AI_model_name", "")).lower().endswith(".engine") and int(getattr(cfg, "ai_model_image_size", 640)) >= 640
+    if not is_native_640:
+        if cfg.detection_window_width >= 600:
+            logger.warning("The object detector window is more than 600 pixels wide, and a large object detector window can have a bad effect on performance.")
+        if cfg.detection_window_height >= 600:
+            logger.warning("The object detector window is more than 600 pixels in height, a large object detector window can have a bad effect on performance.")
     
     # AI
     if _is_cpu_device():

@@ -2491,6 +2491,135 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
         self.assertLessEqual(ctrl2.est_lag_s, 0.044)
         self.assertLess(float(np.mean(errs)), 0.35)
 
+    def test_ow2_yellow_critical_ally_and_low_conf_red_verification(self):
+        from logic.team_filter import classify_ow2_box, filter_ally_and_viewmodel_with_reasons
+
+        img = np.full((640, 640, 3), 26, dtype=np.uint8)
+        # 1. Yellow behind-wall critical-heal teammate + orange chevron + pink '+' cross inside torso (BGR).
+        img[232:242, 118:136] = (20, 165, 250)   # orange-yellow downward chevron
+        img[248:342, 102:152] = (30, 235, 245)   # bright yellow wallhack silhouette fill
+        img[275:305, 116:138] = (120, 60, 250)   # interior pink '+' healing badge
+
+        # 2. Distant tiny headless body at conf=0.14 WITH clear red overhead enemy HP bar -> KEPT!
+        img[142:148, 304:328] = (25, 25, 240)
+        # 3. Distant tiny isolated head (10x10) at conf=0.15 WITH crisp red halo/bar -> KEPT!
+        img[182:186, 404:422] = (25, 25, 240)
+        # 4. Random unverified prop/shadow at conf=0.14 (zero red cue) -> DROPPED as low_conf_unverified!
+
+        boxes = [
+            [98.0, 245.0, 156.0, 345.0],   # 0: Yellow critical-heal behind-wall teammate
+            [305.0, 152.0, 326.0, 202.0],  # 1: Distant enemy body (conf=0.14)
+            [408.0, 190.0, 418.0, 200.0],  # 2: Distant tiny head (conf=0.15)
+            [500.0, 300.0, 526.0, 345.0],  # 3: Neutral map prop (conf=0.14)
+        ]
+        classes = [0, 0, 1, 0]
+        confs = [0.28, 0.14, 0.15, 0.14]
+
+        self.assertEqual(classify_ow2_box(img, boxes[0], "ow2_enemy_red"), "ally")
+        reasons = filter_ally_and_viewmodel_with_reasons(
+            boxes, classes, img, mode="ow2_enemy_red", filter_viewmodel=False, confidences=confs, now=3.0
+        )
+        self.assertEqual(reasons.get(0), "ally")
+        self.assertNotIn(1, reasons)
+        self.assertNotIn(2, reasons)
+        self.assertEqual(reasons.get(3), "low_conf_unverified")
+
+    def test_bidirectional_gain_calibration_slow_sens_and_menu_immune(self):
+        p = AimParameters(
+            mode="angular",
+            yaw_deg_per_count=0.0066,
+            sensitivity=15.0,
+            horizontal_fov_deg=103.0,
+            monitor_width=2560,
+            monitor_height=1440,
+            capture_width=640,
+            capture_height=640,
+            smoothing=0.65,
+            max_counts_per_frame=100.0,
+            input_lag_ms=8.0,
+            meas_noise_px=1.2,
+            lock_strength=0.90,
+        )
+        # 1. Genuine 0.62x slow hardware response under 28ms loop lag adapts eff_gain_scale < 1.0 and settles < 0.25 deg.
+        ctrl = AimController(p)
+        cam_hist = [(0.0, 0.0)]
+        cam_true = 0.0
+        errs = []
+        for i in range(90):
+            tc = i * 0.010
+            ts = tc + 0.004
+            vis = 0.0
+            for th, cx in cam_hist:
+                if tc >= th:
+                    vis = cx
+            ex = 5.5 - vis
+            ox, _ = ctrl.angle_to_pixel_offset(ex, 0.0)
+            out = ctrl.process(320.0 + ox, 320.0, 1, timestamp=tc, sent_time=ts, active=True, aim_part="head")
+            cam_true += (out.move_x / ctrl._counts_per_deg_x) * 0.62
+            cam_hist.append((ts + 0.024, cam_true))
+            errs.append(abs(5.5 - cam_true))
+        self.assertLess(ctrl.eff_gain_scale, 0.90)
+        self.assertGreaterEqual(ctrl.eff_gain_scale, 0.52)
+        self.assertLess(errs[-1], 0.25)
+
+        # 2. 2D UI portrait menu where mouse moves produce 0 camera displacement never drags eff_gain_scale below 1.0.
+        ctrl_ui = AimController(p)
+        for i in range(45):
+            tc = 1.0 + i * 0.010
+            ctrl_ui.process(460.0, 320.0, 99, timestamp=tc, sent_time=tc + 0.004, active=True, aim_part="body")
+        self.assertGreaterEqual(ctrl_ui.eff_gain_scale, 0.99)
+
+    def test_run_distant_center_zoom_merges_micro_heads(self):
+        import run as run_mod
+        from logic.config_watcher import cfg
+        from logic.trt_detector import _FastBoxes, _FastResult
+
+        orig = (cfg.aim_distant_zoom, cfg.AI_conf)
+        calls = []
+
+        class _FakeModel:
+            def predict(self, source=None, **kwargs):
+                calls.append(source.shape[:2])
+                if source.shape[0] >= 600:
+                    return _FastResult(
+                        boxes=_FastBoxes(
+                            xyxy=np.array([[300.0, 290.0, 336.0, 360.0]], dtype=np.float32),
+                            cls=np.array([0], dtype=np.int64),
+                            conf=np.array([0.42], dtype=np.float32),
+                        ),
+                        speed={"inference": 1.6},
+                    )
+                # 288x288 zoom crop [176:464, 176:464] finds micro head at local [138, 118, 146, 128]
+                return _FastResult(
+                    boxes=_FastBoxes(
+                        xyxy=np.array([
+                            [124.0, 114.0, 160.0, 184.0],  # duplicate primary body -> filtered
+                            [138.0, 118.0, 146.0, 128.0],  # new micro head!
+                        ], dtype=np.float32),
+                        cls=np.array([0, 1], dtype=np.int64),
+                        conf=np.array([0.45, 0.21], dtype=np.float32),
+                    ),
+                    speed={"inference": 1.5},
+                )
+
+        # Monkeypatch perform_detection cleanly
+        orig_pd = run_mod.perform_detection
+        try:
+            cfg.aim_distant_zoom = True
+            cfg.AI_conf = 0.13
+            fake = _FakeModel()
+            run_mod.perform_detection = lambda m, im: m.predict(source=im)
+            img = np.zeros((640, 640, 3), dtype=np.uint8)
+            merged = run_mod._merge_distant_zoom_detections(fake, img)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(list(merged.boxes.cls), [0, 1])
+            # Crop origin is 320-144 = 176, so micro head becomes [314, 294, 322, 304]
+            self.assertAlmostEqual(float(merged.boxes.xyxy[1][0]), 314.0)
+            self.assertAlmostEqual(float(merged.boxes.xyxy[1][1]), 294.0)
+        finally:
+            run_mod.perform_detection = orig_pd
+            cfg.aim_distant_zoom, cfg.AI_conf = orig
+
 
 if __name__ == "__main__":
     unittest.main()

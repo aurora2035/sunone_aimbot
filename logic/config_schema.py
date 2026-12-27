@@ -96,6 +96,7 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
     ("Aim", "aim_recoil_delay_ms", "float", 55.0),
     ("Aim", "aim_recoil_max_time_ms", "float", 2200.0),
     ("Aim", "aim_recoil_adaptive", "bool", True),
+    ("Aim", "aim_distant_zoom", "bool", False),
 
     ("Hotkeys", "hotkey_targeting", "str", "None"),
     ("Hotkeys", "hotkey_lock_track", "str", "None"),
