@@ -534,8 +534,13 @@ class TargetSelector:
 
         if raw_id_matches:
             jump_limit = (
-                max(115.0, lock.anchor_w * 2.8, lock.anchor_h * 1.45, shift_mag * 1.65 + 55.0)
-                + max(0.0, dt_gap) * 260.0
+                max(
+                    105.0,
+                    min(180.0, lock.anchor_w * 2.4),
+                    min(195.0, lock.anchor_h * 1.25),
+                    shift_mag * 1.35 + 42.0,
+                )
+                + max(0.0, dt_gap) * 220.0
             )
             valid_id_matches: list[tuple[float, int, Candidate]] = []
             for cand in raw_id_matches:
@@ -586,7 +591,7 @@ class TargetSelector:
                                 lock.forbidden_track_ids.add(bad_tid)
                 return best_cand
 
-        max_spatial_gap = 0.18 if lock.track_id is None else 0.45
+        max_spatial_gap = 0.18 if lock.track_id is None else 0.28
         if dt_gap < 0.0 or dt_gap > max_spatial_gap:
             return None
 
@@ -643,11 +648,19 @@ class TargetSelector:
                 dy_s = ccy - lock.anchor_cy
                 along = dx_s * ray_ux + dy_s * ray_uy
                 perp = math.hypot(dx_s - along * ray_ux, dy_s - along * ray_uy)
-                max_along = max(gate, shift_mag * 6.5 + 28.0)
-                max_perp = max(28.0, lock.anchor_w * 1.15)
-                if 0.0 < along <= max_along and perp <= max_perp:
+                max_along = max(gate, min(220.0, shift_mag * 1.45 + 32.0))
+                min_along = max(0.0, shift_mag * 0.35 - 24.0)
+                max_perp = max(28.0, min(68.0, lock.anchor_w * 1.15))
+                along_err = abs(along - shift_mag)
+                max_along_err = max(36.0, shift_mag * 0.45 + 18.0)
+                fb_clash = (
+                    bool(lock.forbidden_boxes)
+                    and d_other < max(42.0, min(cw, ch) * 1.1)
+                    and d_other < d_best * 0.85
+                )
+                if min_along <= along <= max_along and along_err <= max_along_err and perp <= max_perp and not fb_clash:
                     cam_corr_ok = True
-                    cam_corr_rank = gate + abs(along - shift_mag) + 1.5 * perp
+                    cam_corr_rank = gate + along_err + 1.5 * perp
 
             matched = False
             rank = d_best
@@ -658,19 +671,23 @@ class TargetSelector:
                 ov_min = _box_inter_area(cbox, pred_box) / max(1.0, min(area_c, anchor_area))
                 ov_anchor_min = _box_inter_area(cbox, lock.anchor_xyxy) / max(1.0, min(area_c, anchor_area))
                 ov_min_best = max(ov_min, ov_anchor_min)
-                size_ok = (0.25 <= area_ratio <= 4.0) or (ov_min_best >= 0.42)
+                tight_contain = (
+                    ov_min_best >= 0.72
+                    and d_best <= max(45.0, min(lock.anchor_w, lock.anchor_h, cw, ch) * 1.6)
+                )
+                size_ok = (0.25 <= area_ratio <= 4.0) or tight_contain
                 if untagged_in_crowd:
                     # In multi-enemy scenes, a brand-new ID must show direct overlap/tight proximity
                     # to either the predicted or last-seen anchor (unless every bystander is far away).
                     crowd_clear = d_other > max(gate, d_best * 1.5)
                     pos_ok = (
                         (ov_best >= 0.14)
-                        or (ov_min_best >= 0.30)
+                        or (ov_min_best >= 0.30 and tight_contain)
                         or (d_best <= max(28.0, lock.anchor_w * 1.15))
                         or (crowd_clear and d_best <= gate)
                     )
                 else:
-                    pos_ok = (d_best <= gate) or (ov_best >= 0.15) or (ov_min_best >= 0.42)
+                    pos_ok = (d_best <= gate) or (ov_best >= 0.15) or tight_contain
                 if size_ok and pos_ok:
                     matched = True
                     rank = d_best - max(ov_best, ov_min_best * 0.6) * 40.0
@@ -954,7 +971,8 @@ class TargetSelector:
                 self._clear_strict_lock_state()
                 return None
             if strict_lock and self._hold_lock is not None:
-                if not self._hold_lock_expired(self._hold_lock, ts, hold_release_s):
+                dt_empty = ts - self._hold_lock.last_seen_at
+                if hold_release_s <= 0.0 or (-1.0 <= dt_empty < hold_release_s):
                     return None
                 self._hold_lock = None
             if (
@@ -1381,7 +1399,8 @@ class TargetSelector:
                 self._clear_strict_lock_state()
                 return None
             if strict_lock and self._hold_lock is not None:
-                if not self._hold_lock_expired(self._hold_lock, ts, hold_release_s):
+                dt_empty = ts - self._hold_lock.last_seen_at
+                if hold_release_s <= 0.0 or (-1.0 <= dt_empty < hold_release_s):
                     return None
                 self._hold_lock = None
             if (
@@ -1532,8 +1551,21 @@ class TargetSelector:
                 if chosen is None:
                     lock = self._hold_lock
                     if self._hold_lock_expired(lock, ts, hold_release_s):
+                        dt_since_seen = ts - lock.last_seen_at
+                        pool = aim_candidates
+                        if hold_release_s > 0.0 and 0.0 <= dt_since_seen < hold_release_s:
+                            # Early solo-target expiry: enforce switch delay & radius to stop edge-to-edge whipping
+                            # while allowing unrestricted acquisition once the full hold_release_ms window passes.
+                            switch_delay_s = max(0.0, float(getattr(c, "switch_delay_ms", 0.0)) / 1000.0)
+                            if switch_delay_s > 0.0 and dt_since_seen < switch_delay_s:
+                                return None
+                            switch_radius = float(getattr(c, "switch_max_radius", 0.0))
+                            if 0.0 < switch_radius < 1.0:
+                                pool = [cand for cand in aim_candidates if self._screen_distance(cand) <= switch_radius]
+                                if not pool:
+                                    return None
                         self._clear_strict_lock_state()
-                        chosen = min(aim_candidates, key=score)
+                        chosen = min(pool, key=score)
                         chosen_als = _aliases_for(chosen)
                         self._start_hold_lock(
                             chosen, chosen_als, aim_candidates, body_box_map, alias_map, ts

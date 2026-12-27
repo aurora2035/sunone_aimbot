@@ -1234,7 +1234,7 @@ def _is_ow2_payload_hud_icon(
     bh = max(1.0, y2 - y1)
     cx = 0.5 * (x1 + x2)
     aspect = bw / bh
-    if bw < 16.0 or bh < 16.0 or bw > 48.0 or bh > 48.0 or aspect < 0.68 or aspect > 1.45:
+    if bw < 8.0 or bh < 12.0 or bw > 64.0 or bh > 52.0 or aspect < 0.35 or aspect > 2.2:
         return False
 
     ax1 = max(0, int(round(cx - max(20.0, bw))))
@@ -1403,7 +1403,7 @@ def filter_ally_and_viewmodel_with_reasons(
                 body_status[pi] = "hud_icon"
                 reasons[pi] = "hud_icon"
                 continue
-            if b_conf < 0.34 and _is_ow2_payload_hud_icon(image_bgr, b, mode):
+            if b_conf < 0.44 and _is_ow2_payload_hud_icon(image_bgr, b, mode):
                 body_status[pi] = "hud_icon"
                 reasons[pi] = "hud_icon"
                 continue

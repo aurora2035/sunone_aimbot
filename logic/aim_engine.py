@@ -726,7 +726,8 @@ class AimController:
                 retired_dx = 0.0
                 retired_dy = 0.0
                 retired_count = 0
-                # Retire stale in-flight moves older than 52ms so closed-loop lag tails (~28-44ms) never lock aim.
+                # Retire stale in-flight moves older than 52ms so closed-loop lag tails (~28-44ms) never lock aim,
+                # and prune committed moves older than 150ms so len(self._moves) reflects live motion.
                 for m in self._moves:
                     if not m.committed and (cap_time - m.t_sent) >= 0.052:
                         m.committed = True
@@ -735,6 +736,8 @@ class AimController:
                         retired_dx += m.dx_deg
                         retired_dy += m.dy_deg
                         retired_count += 1
+                while self._moves and self._moves[0].committed and (cap_time - self._moves[0].t_sent) > 0.15:
+                    self._moves.popleft()
 
                 uncommitted_pre = [m for m in self._moves if not m.committed and m.t_sent < cap_time]
                 if uncommitted_pre:
@@ -1319,8 +1322,20 @@ class AimController:
                         r_high=r_high,
                     )
 
-            eff_err_x = self.filt_screen_x - inflight_x
-            eff_err_y = self.filt_screen_y - inflight_y
+            # Same-sign Smith subtraction prevents overshoot; when gain is calibrated, smoothly damp
+            # opposing-sign amplification in the fine zone so stale reverse moves never explode a tiny
+            # residual error into a ping-pong flick (while preserving full braking on large mismatches).
+            inflight_eff_x = inflight_x
+            inflight_eff_y = inflight_y
+            if self.eff_gain_scale < 1.35:
+                if self.filt_screen_x * inflight_x < 0.0 and abs(self.filt_screen_x) < 1.50:
+                    bx = _clamp((abs(self.filt_screen_x) - 1.05) / 0.45, 0.0, 1.0)
+                    inflight_eff_x = inflight_x * (0.20 + 0.80 * bx)
+                if self.filt_screen_y * inflight_y < 0.0 and abs(self.filt_screen_y) < 1.50:
+                    by = _clamp((abs(self.filt_screen_y) - 1.05) / 0.45, 0.0, 1.0)
+                    inflight_eff_y = inflight_y * (0.20 + 0.80 * by)
+            eff_err_x = self.filt_screen_x - inflight_eff_x
+            eff_err_y = self.filt_screen_y - inflight_eff_y
             if abs(angle_x) > anti_rev_floor and angle_x * eff_err_x < 0.0:
                 eff_err_x = 0.0
             if abs(angle_y) > anti_rev_floor and angle_y * eff_err_y < 0.0:

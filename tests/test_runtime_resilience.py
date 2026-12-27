@@ -2858,6 +2858,85 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
         self.assertLess(abs(o_bone.move_y), abs(o_ref.move_y))
         self.assertGreaterEqual(abs(o_bone.move_x), abs(o_ref.move_x) - 2)
 
+    def test_continuity_guard_cam_corr_radius_damping_and_single_char_hud(self):
+        from logic.team_filter import filter_ally_and_viewmodel_with_reasons
+        # 1. cam_corr_ok rejects oversized sideways/along-ray hijack while preserving genuine shifted target.
+        sel = TargetSelector(SelectorConfig(
+            center_x=320.0, center_y=320.0, capture_width=640, capture_height=640,
+            lock_strength=0.90, hold_release_ms=320.0, switch_delay_ms=180.0, switch_max_radius=0.30,
+        ))
+        a = Candidate(0, 192.0, 468.0, 245.0, 271.0, 0, 0.70, track_id=1988, xyxy=(70.0, 333.0, 315.0, 604.0))
+        self.assertEqual(sel.select([a], now=1.000, aim_active=True, strict_lock=True).lock_id, 1988)
+        b_hijack = Candidate(0, 471.0, 287.0, 241.0, 245.0, 0, 0.65, track_id=1994, xyxy=(350.0, 165.0, 591.0, 410.0))
+        self.assertIsNone(sel.select([b_hijack], now=1.041, aim_active=True, strict_lock=True, cam_shift_px=(-1.76, 29.92)))
+
+        sel_ok = TargetSelector(SelectorConfig(
+            center_x=320.0, center_y=320.0, capture_width=640, capture_height=640,
+            lock_strength=0.90, hold_release_ms=320.0, switch_delay_ms=180.0, switch_max_radius=0.30,
+        ))
+        s1 = Candidate(0, 320.0, 320.0, 48.0, 100.0, 0, 0.75, track_id=10, xyxy=(296.0, 270.0, 344.0, 370.0))
+        self.assertEqual(sel_ok.select([s1], now=2.000, aim_active=True, strict_lock=True).lock_id, 10)
+        s2 = Candidate(0, 200.0, 320.0, 48.0, 100.0, 0, 0.75, track_id=11, xyxy=(176.0, 270.0, 224.0, 370.0))
+        got = sel_ok.select([s2], now=2.020, aim_active=True, strict_lock=True, cam_shift_px=(120.0, 0.0))
+        self.assertIsNotNone(got)
+        self.assertEqual(got.lock_id, 10)
+
+        # 2. Tiny lower-edge fragment must not steal lock from a huge overlapping box via loose ov_min.
+        sel_sz = TargetSelector(SelectorConfig(
+            center_x=320.0, center_y=320.0, capture_width=640, capture_height=640,
+            lock_strength=0.90, hold_release_ms=320.0,
+        ))
+        big_a = Candidate(0, 417.0, 196.0, 343.0, 389.0, 0, 0.45, track_id=2839, xyxy=(246.0, 2.0, 589.0, 391.0))
+        self.assertEqual(sel_sz.select([big_a], now=3.000, aim_active=True, strict_lock=True).lock_id, 2839)
+        tiny_b = Candidate(0, 319.0, 397.0, 58.0, 111.0, 0, 0.46, track_id=2840, xyxy=(290.0, 342.0, 348.0, 453.0))
+        self.assertIsNone(sel_sz.select([tiny_b], now=3.018, aim_active=True, strict_lock=True))
+
+        # 3. Early solo-target expiry enforces switch_delay_ms and switch_max_radius (blocks edge whipping).
+        sel_w = TargetSelector(SelectorConfig(
+            center_x=320.0, center_y=320.0, capture_width=640, capture_height=640,
+            lock_strength=0.90, hold_release_ms=320.0, switch_delay_ms=180.0, switch_max_radius=0.30,
+        ))
+        solo = Candidate(0, 310.0, 320.0, 40.0, 90.0, 0, 0.80, track_id=116, xyxy=(290.0, 275.0, 330.0, 365.0))
+        self.assertEqual(sel_w.select([solo], now=4.000, aim_active=True, strict_lock=True).lock_id, 116)
+        edge_far = Candidate(0, 604.0, 301.0, 40.0, 90.0, 0, 0.80, track_id=119, xyxy=(584.0, 256.0, 624.0, 346.0))
+        # At +190ms (past isolated 95ms and switch_delay 180ms, still < hold_release 320ms), far edge is blocked.
+        self.assertIsNone(sel_w.select([edge_far], now=4.190, aim_active=True, strict_lock=True))
+        # Past full hold_release_ms (+340ms), acquisition opens cleanly.
+        self.assertEqual(sel_w.select([edge_far], now=4.340, aim_active=True, strict_lock=True).lock_id, 119)
+
+        # 4. AimController damps opposing-sign Smith inflight amplification (reproduces f4948->f4949).
+        ctrl = AimController(AimParameters(
+            mode="angular", yaw_deg_per_count=0.0066, sensitivity=15.0,
+            horizontal_fov_deg=103.0, monitor_width=2560, monitor_height=1440,
+            capture_width=640, capture_height=640, smoothing=0.65,
+            max_counts_per_frame=55.0, input_lag_ms=8.0, lock_strength=0.90,
+        ))
+        ctrl.process(280.0, 320.0, 57, timestamp=5.000, sent_time=5.003, active=True, aim_part="head")
+        ctrl.process(265.0, 320.0, 57, timestamp=5.008, sent_time=5.011, active=True, aim_part="head")
+        ctrl.process(275.0, 320.0, 57, timestamp=5.015, sent_time=5.018, active=True, aim_part="head")
+        # Target crosses slightly right (+6.5px) while large negative moves remain in-flight.
+        o_rev = ctrl.process(326.5, 320.0, 57, timestamp=5.022, sent_time=5.025, active=True, aim_part="head")
+        self.assertLess(abs(o_rev.move_x), 12)
+        self.assertLess(abs(o_rev.error_x_deg), 1.5)
+
+        # 5. Narrow single-char payload HUD text ('护', 12x25, conf=0.29) beneath red P diamond -> hud_icon;
+        #    large enemy silhouette under diamond stays kept.
+        img = np.full((640, 640, 3), 50, dtype=np.uint8)
+        img[290:334, 438:478] = (20, 20, 235)  # tall solid red P diamond above narrow glyph
+        img[190:240, 120:200] = (20, 20, 235)  # red diamond above real wide body
+        img[278:363, 121:125] = (20, 20, 240)  # vivid red left outline on real enemy body
+        img[278:363, 193:197] = (20, 20, 240)  # vivid red right outline on real enemy body
+        reasons = filter_ally_and_viewmodel_with_reasons(
+            [[452.0, 336.0, 464.0, 361.0], [120.0, 276.0, 198.0, 365.0]],
+            [0, 0],
+            img,
+            mode="ow2_enemy_red",
+            filter_viewmodel=False,
+            confidences=[0.294, 0.65],
+        )
+        self.assertEqual(reasons.get(0), "hud_icon")
+        self.assertNotIn(1, reasons)
+
 
 if __name__ == "__main__":
     unittest.main()
