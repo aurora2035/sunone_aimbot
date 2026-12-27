@@ -84,6 +84,46 @@ class _HeadAnchor:
 
 
 @dataclass
+class _BoneState:
+    part: str  # "head" | "body"
+    head_streak: int = 0
+    last_head_det_at: float = -1e9
+    last_switch_at: float = -1e9
+    last_seen_at: float = -1e9
+    blend_from_rel_y: float = 0.0
+    blend_start_at: float = -1e9
+    blend_dur_s: float = 0.0
+    last_rel_y: float = -0.31
+    last_aim_y: float = 0.0
+
+
+def _clamp_rel_y(val: float) -> float:
+    return max(-0.58, min(0.10, float(val)))
+
+
+def _eval_bone_blend(state: _BoneState, ts: float, target_rel_y: float) -> float:
+    """Blend normalized vertical offset relative to body center for smooth bone changes."""
+    if state.blend_dur_s <= 0.0:
+        state.last_rel_y = target_rel_y
+        return target_rel_y
+    elapsed = ts - state.blend_start_at
+    if elapsed >= state.blend_dur_s or elapsed < 0.0:
+        state.blend_dur_s = 0.0
+        state.last_rel_y = target_rel_y
+        return target_rel_y
+    u = elapsed / state.blend_dur_s
+    if state.part == "head":
+        # Fast ease-out upward onto head so headshots stay snappy without harsh vertical snaps.
+        ease = 1.0 - (1.0 - u) * (1.0 - u)
+    else:
+        # Gentle smoothstep downward to upper chest after sustained head loss.
+        ease = u * u * (3.0 - 2.0 * u)
+    rel = state.blend_from_rel_y + (target_rel_y - state.blend_from_rel_y) * ease
+    state.last_rel_y = rel
+    return rel
+
+
+@dataclass
 class _HoldLockState:
     canonical_id: int
     track_id: Optional[int]
@@ -247,6 +287,7 @@ class TargetSelector:
         self._last_alias_track_ids: set[int] = set()
         self.sticky_hits = 0
         self._head_anchors: dict[int, _HeadAnchor] = {}
+        self._bone_states: dict[int, _BoneState] = {}
         self._last_seen_time: Optional[float] = None
         self._lost_at: Optional[float] = None
         self._had_active_lock: bool = False
@@ -267,6 +308,7 @@ class TargetSelector:
         self._last_alias_track_ids.clear()
         self.sticky_hits = 0
         self._head_anchors.clear()
+        self._bone_states.clear()
         self._last_seen_time = None
         self._lost_at = None
         self._had_active_lock = False
@@ -883,7 +925,7 @@ class TargetSelector:
         if eff_strength >= 0.85 and eff_head_hold_ms > 0.0:
             eff_head_hold_ms = max(eff_head_hold_ms, 340.0 if eff_strength >= 0.95 else 300.0)
 
-        # Prune expired head anchors.
+        # Prune expired head anchors and bone hysteresis states.
         if self._head_anchors and eff_head_hold_ms > 0.0:
             max_age_s = eff_head_hold_ms / 1000.0
             self._head_anchors = {
@@ -891,6 +933,11 @@ class TargetSelector:
             }
         else:
             self._head_anchors.clear()
+        bone_ttl_s = max(0.85, float(getattr(c, "hold_release_ms", 460.0)) / 1000.0 + 0.35)
+        if self._bone_states:
+            self._bone_states = {
+                k: st for k, st in self._bone_states.items() if -1.0 <= (ts - st.last_seen_at) <= bone_ttl_s
+            }
 
         grace_s = max(0.0, float(getattr(c, "lost_grace_ms", 0.0)) / 1000.0)
         if aim_active and grace_s > 0.0 and eff_strength >= 0.85:
@@ -964,64 +1011,184 @@ class TargetSelector:
             if eff_bone != "upper_body" and heads:
                 attached_head = synthesize_head_from_body(heads, body, c.head_class)
 
-            if attached_head is None and eff_bone != "upper_body" and body.track_id is not None:
-                body_anc = self._head_anchors.get(body.track_id)
+            hold_canon: Optional[int] = (
+                self._hold_lock.canonical_id
                 if (
-                    body_anc is None
-                    and strict_lock
+                    strict_lock
                     and self._hold_lock is not None
+                    and body.track_id is not None
                     and (
                         (body.track_id in self._hold_lock.all_ids())
                         or _same_entity_overlap(body.xyxy, self._hold_lock.anchor_xyxy)
                     )
-                ):
-                    body_anc = self._head_anchors.get(self._hold_lock.canonical_id)
+                )
+                else None
+            )
+            bone_key: Optional[int] = hold_canon if hold_canon is not None else body.track_id
+            prev_bone: Optional[_BoneState] = None
+            if eff_bone == "head_priority" and bone_key is not None:
+                prev_bone = self._bone_states.get(bone_key)
+                if prev_bone is None and body.track_id is not None and body.track_id != bone_key:
+                    prev_bone = self._bone_states.get(body.track_id)
+                if prev_bone is not None and (ts - prev_bone.last_seen_at) > 0.45:
+                    prev_bone = None
+
+            if attached_head is None and eff_bone != "upper_body" and body.track_id is not None:
+                body_anc = self._head_anchors.get(body.track_id)
+                if body_anc is None and hold_canon is not None:
+                    body_anc = self._head_anchors.get(hold_canon)
             else:
                 body_anc = None
 
+            # Always claim an attached head so weak flickering heads held on body
+            # never leak as separate standalone head candidates below.
             if attached_head is not None:
                 used_heads.add(attached_head.index)
-                tid = body.track_id if body.track_id is not None else attached_head.track_id
-                hits = max(body.hits, attached_head.hits)
-                if body.track_id is not None and eff_head_hold_ms > 0.0 and body.w > 0.0 and body.h > 0.0:
-                    hold_canon = (
-                        self._hold_lock.canonical_id
-                        if (
-                            strict_lock
-                            and self._hold_lock is not None
-                            and (
-                                (body.track_id in self._hold_lock.all_ids())
-                                or _same_entity_overlap(body.xyxy, self._hold_lock.anchor_xyxy)
-                            )
-                        )
-                        else None
-                    )
-                    prev = self._head_anchors.get(body.track_id)
-                    if prev is None and hold_canon is not None:
-                        prev = self._head_anchors.get(hold_canon)
-                    bw_stab = min(body.w, prev.ref_bw * 1.15) if (prev is not None and prev.ref_bw > 0.0) else body.w
-                    bh_stab = min(body.h, prev.ref_bh * 1.15) if (prev is not None and prev.ref_bh > 0.0) else body.h
-                    rel_x = max(-0.35, min(0.35, (attached_head.x - body.x) / max(bw_stab, 1e-6)))
-                    rel_y = max(-0.55, min(0.0, (attached_head.y - body.y) / max(bh_stab, 1e-6)))
-                    rel_w = max(0.08, min(0.6, attached_head.w / max(bw_stab, 1e-6)))
-                    rel_h = max(0.08, min(0.5, attached_head.h / max(bh_stab, 1e-6)))
-                    if prev is not None:
-                        a = 0.45
-                        rel_x = prev.rel_x + a * (rel_x - prev.rel_x)
-                        rel_y = prev.rel_y + a * (rel_y - prev.rel_y)
-                        rel_w = prev.rel_w + a * (rel_w - prev.rel_w)
-                        rel_h = prev.rel_h + a * (rel_h - prev.rel_h)
-                        ref_bw = prev.ref_bw + 0.35 * (bw_stab - prev.ref_bw)
-                        ref_bh = prev.ref_bh + 0.35 * (bh_stab - prev.ref_bh)
-                    else:
-                        ref_bw = body.w
-                        ref_bh = body.h
+
+            if attached_head is not None and body.track_id is not None and eff_head_hold_ms > 0.0 and body.w > 0.0 and body.h > 0.0:
+                prev = self._head_anchors.get(body.track_id)
+                if prev is None and hold_canon is not None:
+                    prev = self._head_anchors.get(hold_canon)
+                bw_stab = min(body.w, prev.ref_bw * 1.15) if (prev is not None and prev.ref_bw > 0.0) else body.w
+                bh_stab = min(body.h, prev.ref_bh * 1.15) if (prev is not None and prev.ref_bh > 0.0) else body.h
+                rel_x = max(-0.35, min(0.35, (attached_head.x - body.x) / max(bw_stab, 1e-6)))
+                rel_y = max(-0.55, min(0.0, (attached_head.y - body.y) / max(bh_stab, 1e-6)))
+                rel_w = max(0.08, min(0.6, attached_head.w / max(bw_stab, 1e-6)))
+                rel_h = max(0.08, min(0.5, attached_head.h / max(bh_stab, 1e-6)))
+                if prev is not None:
+                    a = 0.45
+                    rel_x = prev.rel_x + a * (rel_x - prev.rel_x)
+                    rel_y = prev.rel_y + a * (rel_y - prev.rel_y)
+                    rel_w = prev.rel_w + a * (rel_w - prev.rel_w)
+                    rel_h = prev.rel_h + a * (rel_h - prev.rel_h)
+                    ref_bw = prev.ref_bw + 0.35 * (bw_stab - prev.ref_bw)
+                    ref_bh = prev.ref_bh + 0.35 * (bh_stab - prev.ref_bh)
+                else:
+                    ref_bw = body.w
+                    ref_bh = body.h
+                # Only commit a fresh head anchor when not rejecting a 1-frame weak head on body.
+                commit_anchor = (
+                    eff_bone != "head_priority"
+                    or prev_bone is None
+                    or prev_bone.part == "head"
+                    or attached_head.confidence >= 0.32
+                    or (ts - prev_bone.last_head_det_at) <= 0.11
+                )
+                if commit_anchor:
                     new_anc = _HeadAnchor(rel_x, rel_y, rel_w, rel_h, ref_bw, ref_bh, ts)
                     self._head_anchors[body.track_id] = new_anc
                     if hold_canon is not None:
                         self._head_anchors[hold_canon] = new_anc
 
-                aim_y = attached_head.y + head_y_offset * attached_head.h
+            # Comfort hysteresis for head_priority: prefer head reliably while suppressing
+            # 1-frame weak-head snaps and rapid head <-> body ping-pong oscillation.
+            body_rel_y = _clamp_rel_y(-c.body_y_offset)
+            chosen_mode = "body"
+            bone_state: Optional[_BoneState] = None
+            if eff_bone == "head_priority":
+                if prev_bone is None:
+                    head_streak = 1 if attached_head is not None else 0
+                    last_head_det = ts if attached_head is not None else -1e9
+                    if attached_head is not None and attached_head.confidence >= 0.28:
+                        chosen_mode = "head_det"
+                    elif body_anc is not None:
+                        chosen_mode = "head_anc"
+                    else:
+                        chosen_mode = "body"
+                    init_rel = (
+                        _clamp_rel_y((attached_head.y + head_y_offset * attached_head.h - body.y) / max(body.h, 1.0))
+                        if chosen_mode == "head_det"
+                        else body_rel_y
+                    )
+                    bone_state = _BoneState(
+                        part="head" if chosen_mode.startswith("head") else "body",
+                        head_streak=head_streak,
+                        last_head_det_at=last_head_det,
+                        last_switch_at=-1e9,
+                        last_seen_at=ts,
+                        last_rel_y=init_rel,
+                    )
+                else:
+                    bone_state = prev_bone
+                    if attached_head is not None:
+                        bone_state.head_streak = (
+                            bone_state.head_streak + 1
+                            if (ts - bone_state.last_head_det_at) <= 0.11
+                            else 1
+                        )
+                        bone_state.last_head_det_at = ts
+                    elif (ts - bone_state.last_head_det_at) > 0.11:
+                        bone_state.head_streak = 0
+
+                    if bone_state.part == "head":
+                        if attached_head is not None:
+                            chosen_mode = "head_det"
+                        elif body_anc is not None:
+                            chosen_mode = "head_anc"
+                        else:
+                            chosen_mode = "body"
+                            bone_state.part = "body"
+                            bone_state.last_switch_at = ts
+                            from_rel = _clamp_rel_y(bone_state.last_rel_y)
+                            if abs(body_rel_y - from_rel) * max(body.h, 1.0) > 6.0:
+                                bone_state.blend_from_rel_y = from_rel
+                                bone_state.blend_start_at = ts
+                                bone_state.blend_dur_s = 0.110
+                            else:
+                                bone_state.blend_dur_s = 0.0
+                    else:
+                        in_cooldown = (ts - bone_state.last_switch_at) < 0.220
+                        promote = False
+                        if attached_head is not None:
+                            if not in_cooldown:
+                                promote = (
+                                    attached_head.confidence >= 0.34
+                                    or (bone_state.head_streak >= 2 and attached_head.confidence >= 0.16)
+                                )
+                            else:
+                                promote = (
+                                    bone_state.head_streak >= 2 and attached_head.confidence >= 0.42
+                                )
+                        if promote and attached_head is not None:
+                            chosen_mode = "head_det"
+                            bone_state.part = "head"
+                            bone_state.last_switch_at = ts
+                            target_rel = _clamp_rel_y(
+                                (attached_head.y + head_y_offset * attached_head.h - body.y) / max(body.h, 1.0)
+                            )
+                            from_rel = _clamp_rel_y(bone_state.last_rel_y)
+                            if abs(target_rel - from_rel) * max(body.h, 1.0) > 6.0:
+                                bone_state.blend_from_rel_y = from_rel
+                                bone_state.blend_start_at = ts
+                                bone_state.blend_dur_s = 0.075
+                            else:
+                                bone_state.blend_dur_s = 0.0
+                        else:
+                            chosen_mode = "body"
+                    bone_state.last_seen_at = ts
+                if bone_key is not None and bone_state is not None:
+                    self._bone_states[bone_key] = bone_state
+                    if body.track_id is not None and body.track_id != bone_key:
+                        self._bone_states[body.track_id] = bone_state
+            elif attached_head is not None:
+                chosen_mode = "head_det"
+            elif body_anc is not None:
+                chosen_mode = "head_anc"
+            elif eff_bone == "head_only":
+                chosen_mode = "head_only"
+            else:
+                chosen_mode = "body"
+
+            if chosen_mode == "head_det" and attached_head is not None:
+                tid = body.track_id if body.track_id is not None else attached_head.track_id
+                hits = max(body.hits, attached_head.hits)
+                raw_aim_y = attached_head.y + head_y_offset * attached_head.h
+                if bone_state is not None and body.h > 0.0:
+                    target_rel = _clamp_rel_y((raw_aim_y - body.y) / max(body.h, 1.0))
+                    aim_y = body.y + _eval_bone_blend(bone_state, ts, target_rel) * body.h
+                    bone_state.last_aim_y = aim_y
+                else:
+                    aim_y = raw_aim_y
                 cand_obj = Candidate(
                     index=attached_head.index,
                     x=attached_head.x,
@@ -1045,7 +1212,7 @@ class TargetSelector:
                 alias_map[id(cand_obj)] = als
                 body_box_map[id(cand_obj)] = body.xyxy
                 aim_candidates.append(cand_obj)
-            elif body_anc is not None:
+            elif chosen_mode == "head_anc" and body_anc is not None:
                 anc = body_anc
                 bw_stab = min(body.w, anc.ref_bw * 1.12) if anc.ref_bw > 0.0 else body.w
                 bh_stab = min(body.h, anc.ref_bh * 1.12) if anc.ref_bh > 0.0 else body.h
@@ -1053,7 +1220,13 @@ class TargetSelector:
                 hy = body.y + anc.rel_y * bh_stab
                 hw = bw_stab * anc.rel_w
                 hh = bh_stab * anc.rel_h
-                aim_y = hy + head_y_offset * hh
+                raw_aim_y = hy + head_y_offset * hh
+                if bone_state is not None and body.h > 0.0:
+                    target_rel = _clamp_rel_y((raw_aim_y - body.y) / max(body.h, 1.0))
+                    aim_y = body.y + _eval_bone_blend(bone_state, ts, target_rel) * body.h
+                    bone_state.last_aim_y = aim_y
+                else:
+                    aim_y = raw_aim_y
                 cand_obj = Candidate(
                     index=body.index,
                     x=hx,
@@ -1076,7 +1249,7 @@ class TargetSelector:
                     alias_map[id(cand_obj)] = als
                 body_box_map[id(cand_obj)] = body.xyxy
                 aim_candidates.append(cand_obj)
-            elif eff_bone == "head_only":
+            elif chosen_mode == "head_only":
                 aim_y = body.y - head_fb_offset * body.h
                 est_h = max(8.0, body.h * 0.22)
                 est_w = min(max(8.0, body.w * 0.42), est_h * 1.15)
@@ -1103,7 +1276,11 @@ class TargetSelector:
                 body_box_map[id(cand_obj)] = body.xyxy
                 aim_candidates.append(cand_obj)
             else:
-                aim_y = body.y - c.body_y_offset * body.h
+                if bone_state is not None and body.h > 0.0:
+                    aim_y = body.y + _eval_bone_blend(bone_state, ts, body_rel_y) * body.h
+                    bone_state.last_aim_y = aim_y
+                else:
+                    aim_y = body.y - c.body_y_offset * body.h
                 cand_obj = Candidate(
                     index=body.index,
                     x=body.x,
@@ -1242,10 +1419,15 @@ class TargetSelector:
             elif cand.index == self.last_index and cand.track_id is None:
                 sticky_bonus = 0.01
             confirm_bonus = 0.015 if cand.hits >= 2 else 0.0
+            head_pref_bonus = (
+                0.025
+                if eff_bone == "head_priority" and cand.aim_part == "head" and (cand.hits >= 2 or cand.confidence >= 0.35)
+                else 0.0
+            )
             occlusion_penalty = 0.0
             if c.visibility_mode == "soft" and not cand.visible:
                 occlusion_penalty = 0.08
-            return dist - conf_bonus - sticky_bonus - confirm_bonus + occlusion_penalty
+            return dist - conf_bonus - sticky_bonus - confirm_bonus - head_pref_bonus + occlusion_penalty
 
         prev: Optional[Candidate] = None
         if switch_target and aim_active:

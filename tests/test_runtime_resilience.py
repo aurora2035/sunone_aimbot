@@ -2789,6 +2789,75 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
         self.assertNotIn(5, reasons)
         self.assertEqual(reasons.get(6), "hud_icon")
 
+    def test_head_priority_hysteresis_and_smooth_bone_transition(self):
+        # 1. Confident head locks immediately on frame 1 at exact head height.
+        sel = TargetSelector(SelectorConfig(
+            center_x=320.0, center_y=320.0, capture_width=640, capture_height=640,
+            bone_mode="head_priority", head_y_offset=0.06, body_y_offset=0.31,
+            head_hold_ms=140.0, lock_strength=0.90, hold_release_ms=480.0,
+        ))
+        body_a = Candidate(0, 320.0, 355.0, 50.0, 120.0, 0, 0.70, track_id=10, xyxy=(295.0, 295.0, 345.0, 415.0))
+        head_hi = Candidate(1, 320.0, 305.0, 16.0, 18.0, 1, 0.60, track_id=11, xyxy=(312.0, 296.0, 328.0, 314.0))
+        p0 = sel.select([body_a, head_hi], now=1.000, aim_active=True, strict_lock=True)
+        self.assertEqual(p0.aim_part, "head")
+        self.assertAlmostEqual(p0.y, 305.0 + 0.06 * 18.0, places=2)
+
+        # 2. On sustained head loss past 300ms hold window, head->body transitions gently (smoothstep, no instant jump).
+        p_hold = sel.select([body_a], now=1.200, aim_active=True, strict_lock=True)
+        self.assertEqual(p_hold.aim_part, "head")
+        p_drop = sel.select([body_a], now=1.350, aim_active=True, strict_lock=True)
+        self.assertEqual(p_drop.aim_part, "body")
+        body_target_y = 355.0 - 0.31 * 120.0  # 317.8
+        self.assertLess(abs(p_drop.y - p_hold.y), 2.0)  # frame 0 of smoothstep starts seamlessly at prior head height
+        p_mid = sel.select([body_a], now=1.405, aim_active=True, strict_lock=True)
+        self.assertGreater(p_mid.y, p_drop.y + 3.0)
+        self.assertLess(p_mid.y, body_target_y - 2.0)
+        p_end = sel.select([body_a], now=1.470, aim_active=True, strict_lock=True)
+        self.assertAlmostEqual(p_end.y, body_target_y, places=2)
+
+        # 3. During the 220ms post-fallback cooldown, weak 1-frame head flickers stay calmly on body (no ping-pong).
+        head_weak = Candidate(1, 320.0, 305.0, 16.0, 18.0, 1, 0.20, track_id=12, xyxy=(312.0, 296.0, 328.0, 314.0))
+        p_wk1 = sel.select([body_a, head_weak], now=1.485, aim_active=True, strict_lock=True)
+        self.assertEqual(p_wk1.aim_part, "body")
+        p_wk2 = sel.select([body_a, head_weak], now=1.500, aim_active=True, strict_lock=True)
+        self.assertEqual(p_wk2.aim_part, "body")
+
+        # 4. After cooldown and gap (>110ms), a persistent weak head (2 consecutive frames) promotes smoothly back to head.
+        p_pr1 = sel.select([body_a, head_weak], now=1.620, aim_active=True, strict_lock=True)
+        self.assertEqual(p_pr1.aim_part, "body")
+        p_pr2 = sel.select([body_a, head_weak], now=1.636, aim_active=True, strict_lock=True)
+        self.assertEqual(p_pr2.aim_part, "head")
+        self.assertLess(abs(p_pr2.y - p_pr1.y), 2.0)  # seamless ease-out start
+        p_pr_end = sel.select([body_a, head_weak], now=1.720, aim_active=True, strict_lock=True)
+        self.assertAlmostEqual(p_pr_end.y, 305.0 + 0.06 * 18.0, places=2)
+
+        # 5. New target starting with a 1-frame weak head starts on body, then promotes cleanly on frame 2.
+        sel2 = TargetSelector(SelectorConfig(
+            center_x=320.0, center_y=320.0, capture_width=640, capture_height=640,
+            bone_mode="head_priority", head_y_offset=0.06, body_y_offset=0.31,
+            head_hold_ms=140.0, lock_strength=0.90,
+        ))
+        q1 = sel2.select([body_a, head_weak], now=2.000, aim_active=True, strict_lock=True)
+        self.assertEqual(q1.aim_part, "body")
+        q2 = sel2.select([body_a, head_weak], now=2.016, aim_active=True, strict_lock=True)
+        self.assertEqual(q2.aim_part, "head")
+
+        # 6. AimController softens vertical step kick on bone_changed while keeping horizontal tracking full speed.
+        p_cfg = AimParameters(
+            mode="angular", yaw_deg_per_count=0.0066, sensitivity=15.0,
+            horizontal_fov_deg=103.0, monitor_width=2560, monitor_height=1440,
+            capture_width=640, capture_height=640, smoothing=0.65,
+            max_counts_per_frame=55.0, input_lag_ms=8.0, lock_strength=0.90,
+        )
+        c_ctrl = AimController(p_cfg)
+        c_ctrl.process(320.0, 320.0, 1, timestamp=3.000, sent_time=3.003, active=True, aim_part="body")
+        o_bone = c_ctrl.process(380.0, 260.0, 1, timestamp=3.016, sent_time=3.019, active=True, aim_part="head")
+        c_ref = AimController(p_cfg)
+        c_ref.process(320.0, 320.0, 1, timestamp=3.000, sent_time=3.003, active=True, aim_part="head")
+        o_ref = c_ref.process(380.0, 260.0, 1, timestamp=3.016, sent_time=3.019, active=True, aim_part="head")
+        self.assertLess(abs(o_bone.move_y), abs(o_ref.move_y))
+        self.assertGreaterEqual(abs(o_bone.move_x), abs(o_ref.move_x) - 2)
+
 
 if __name__ == "__main__":
     unittest.main()

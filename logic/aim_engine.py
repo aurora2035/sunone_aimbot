@@ -283,6 +283,7 @@ class AimController:
             self.eff_gain_scale = 1.0
         self.target_key = None
         self._last_aim_part: Optional[str] = None
+        self._part_blend_frames: int = 0
         self.last_time: Optional[float] = None
         self.prev_world_x: Optional[float] = None
         self.prev_world_y: Optional[float] = None
@@ -649,22 +650,25 @@ class AimController:
         ads_changed = (not target_changed) and (bool(ads_active) != self._last_ads_active) and (abs(p.ads_scale - 1.0) > 1e-4)
         self._last_ads_active = bool(ads_active)
         gap_reset = (not target_changed) and (dt * 1000.0 > p.reset_gap_ms)
+        bone_changed = (
+            not target_changed
+            and not gap_reset
+            and aim_part is not None
+            and self._last_aim_part is not None
+            and aim_part != self._last_aim_part
+        )
         part_changed = (
             not target_changed
             and not gap_reset
-            and (
-                ads_changed
-                or (
-                    aim_part is not None
-                    and self._last_aim_part is not None
-                    and aim_part != self._last_aim_part
-                )
-            )
+            and (ads_changed or bone_changed)
         )
+        if bone_changed:
+            self._part_blend_frames = 4
         coh_scale = 1.0
         if target_changed or gap_reset:
             self.target_key = target_key
             self._last_aim_part = aim_part
+            self._part_blend_frames = 0
             self.last_time = cap_time
             if target_changed:
                 self._target_acquired_time = cap_time
@@ -1407,6 +1411,13 @@ class AimController:
 
         gain_x = gain * 0.65 if self._osc_cooldown_x > 0 else gain
         gain_y = gain * 0.65 if self._osc_cooldown_y > 0 else gain
+        y_step_cap: Optional[float] = None
+        if self._part_blend_frames > 0:
+            step_idx = 4 - self._part_blend_frames
+            gain_y *= 0.50 + 0.125 * step_idx
+            if p.max_counts_per_frame > 0.0:
+                y_step_cap = max(6.0, p.max_counts_per_frame * (0.45 + 0.14 * step_idx))
+            self._part_blend_frames -= 1
         vx_cmd = vx_eff * (0.45 if self._osc_cooldown_x > 0 else 1.0)
         vy_cmd = vy_eff * (0.45 if self._osc_cooldown_y > 0 else 1.0)
         if self._osc_cooldown_x > 0:
@@ -1416,6 +1427,8 @@ class AimController:
 
         cmd_cnt_x = (pred_x * gain_x + vx_cmd * ff_dt) * eff_cpd_x
         cmd_cnt_y = (pred_y * gain_y + vy_cmd * ff_dt) * eff_cpd_y
+        if y_step_cap is not None and abs(cmd_cnt_y) > y_step_cap:
+            cmd_cnt_y = math.copysign(y_step_cap, cmd_cnt_y)
         fine_rev_floor = max(0.12, eff_dz_deg * 1.5)
         if abs(angle_x) > anti_rev_floor and angle_x * cmd_cnt_x < 0.0:
             cmd_cnt_x = 0.0
