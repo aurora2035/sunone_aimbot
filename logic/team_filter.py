@@ -88,11 +88,84 @@ def _count_enemy_ally_pixels(bgr: np.ndarray, mode: str) -> tuple[int, int]:
     elif mode == "ow2_enemy_yellow":
         enemy_mask = vivid & (hue >= 36.0) & (hue <= 68.0) & (r >= b + 40) & (g >= b + 35)
     else:  # ow2_enemy_red / generic_ally / cs2
-        enemy_mask = vivid & ((hue <= 20.0) | (hue >= 336.0)) & (r >= g + 35) & (r >= b + 35)
+        # OW2 enemy outlines & nameplates sit in bright neon-crimson/magenta-red
+        # (hue >= 332 or hue <= 6.0) with high red channel luminance (R >= 155).
+        # Warm brown/terracotta/painted walls (hue 7..20 or R < 155) must hit
+        # ultra-high brightness/saturation before counting as enemy cues.
+        neon_core = (
+            ((hue <= 6.0) | (hue >= 332.0))
+            & (r >= 155)
+            & (diff >= 0.38 * np.maximum(maxc, 1.0))
+            & (r - np.maximum(g, b) >= 46)
+        )
+        warm_bright = (
+            (hue <= 20.0)
+            & (r >= 188)
+            & (diff >= 0.50 * np.maximum(maxc, 1.0))
+            & (r - np.maximum(g, b) >= 58)
+        )
+        enemy_mask = vivid & (neon_core | warm_bright)
 
-    # Friendly outline & nameplates are bright cyan / sky-blue.
-    ally_mask = vivid & (hue >= 170.0) & (hue <= 242.0) & (b >= r + 24)
+    # Friendly outlines/nameplates are bright cyan/sky-blue; party/group mates can be mint-teal-cyan.
+    sky_cyan = vivid & (hue >= 166.0) & (hue <= 242.0) & (b >= r + 24)
+    mint_party = (
+        (maxc >= 175.0)
+        & (g >= 175)
+        & (b >= 155)
+        & (g >= r + 24)
+        & (b >= r + 12)
+        & (hue >= 132.0)
+        & (hue < 166.0)
+    )
+    ally_mask = sky_cyan | mint_party
     return int(np.count_nonzero(enemy_mask)), int(np.count_nonzero(ally_mask))
+
+
+def _wallhack_glow_pixels(roi: np.ndarray) -> tuple[int, int]:
+    """Count bright glowing cyan / mint-teal wallhack teammate pixels inside a ROI.
+
+    Distinguishes uniform glowing wallhack silhouettes (high G AND high B) from
+    dark-blue enemy armor/clothing (low G, e.g. BGR (200, 80, 30)).
+    """
+    if roi.size == 0:
+        return 0, 0
+    hue, maxc, diff = _bgr_to_hsv_masks(roi)
+    b = roi[..., 0].astype(np.int16, copy=False)
+    g = roi[..., 1].astype(np.int16, copy=False)
+    r = roi[..., 2].astype(np.int16, copy=False)
+    cyan_glow = (
+        (b >= 175)
+        & (g >= 155)
+        & (np.minimum(b, g) - r >= 45)
+        & (hue >= 166.0)
+        & (hue <= 210.0)
+    )
+    mint_glow = (
+        (g >= 175)
+        & (b >= 155)
+        & (g >= r + 24)
+        & (b >= r + 12)
+        & (hue >= 132.0)
+        & (hue < 166.0)
+    )
+    return int(np.count_nonzero(cyan_glow | mint_glow)), int(roi.shape[0] * roi.shape[1])
+
+
+def _suppress_painted_wall_red(roi: np.ndarray, e_cnt: int) -> int:
+    """Attenuate false enemy counts produced by flat painted terracotta/red walls."""
+    if e_cnt <= 0 or roi.size == 0 or roi.shape[0] * roi.shape[1] <= 0:
+        return e_cnt
+    total = int(roi.shape[0] * roi.shape[1])
+    ratio = e_cnt / float(total)
+    if ratio <= 0.36:
+        return e_cnt
+    r = roi[..., 2].astype(np.int16, copy=False)
+    g = roi[..., 1].astype(np.int16, copy=False)
+    b = roi[..., 0].astype(np.int16, copy=False)
+    ultra_bright = int(np.count_nonzero((r >= 202) & (r - np.maximum(g, b) >= 65)))
+    if ultra_bright <= max(8, int(e_cnt * 0.14)):
+        return 0
+    return e_cnt
 
 
 def _count_cs2_ally_strip(roi: np.ndarray, high_purity_only: bool = False) -> tuple[int, int]:
@@ -175,6 +248,7 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
     x1, y1, x2, y2 = (float(v) for v in box_xyxy)
     bw = max(1.0, x2 - x1)
     bh = max(1.0, y2 - y1)
+    cx = 0.5 * (x1 + x2)
 
     ix1 = max(0, int(round(x1 - 3)))
     ix2 = min(img_w, int(round(x2 + 3)))
@@ -184,27 +258,40 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
     e_oh = 0
     a_oh = 0
     oh_area = 0
+    oh_src_area = 0
 
     # 1. Overhead healthbar + nameplate band (primary tight band for enemy & ally;
-    #    extended high-altitude band 0.36..0.64*bh strictly ABOVE y1 specifically catches
-    #    elevated OW2 teammate chevrons/nameplates even when red-skin armor enters y1..y1+8).
+    #    extended high-altitude band catches elevated OW2 teammate chevrons/nameplates
+    #    even for small/crouched boxes down to 16px without reaching into distant boxes).
     oh_y1 = max(0, int(round(y1 - max(10.0, 0.36 * bh))))
     oh_y2 = min(img_h, int(round(y1 + max(3.0, 0.05 * bh))))
     if ix2 > ix1 and oh_y2 > oh_y1:
         oh_slice = image_bgr[oh_y1:oh_y2, ix1:ix2]
         e_oh, a_oh = _count_enemy_ally_pixels(oh_slice, mode)
         oh_area = int(oh_slice.shape[0] * oh_slice.shape[1])
+        oh_src_area = oh_area
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            e_oh = _suppress_painted_wall_red(oh_slice, e_oh)
 
     e_hi = 0
     a_hi = 0
-    hi_y1 = max(0, int(round(y1 - max(16.0, 0.64 * bh))))
-    hi_y2 = min(img_h, int(round(y1 + 1.0)))
-    if bh >= 40.0 and ix2 > ix1 and hi_y2 > hi_y1:
-        hi_slice = image_bgr[hi_y1:hi_y2, ix1:ix2]
+    hi_area = 0
+    hi_reach = min(84.0, max(54.0, 1.55 * bh)) if bh < 65.0 else min(82.0, max(48.0, 0.72 * bh))
+    hi_y1 = max(0, int(round(y1 - hi_reach)))
+    hi_y2 = min(img_h, int(round(y1 + 2.0)))
+    hi_x1 = max(0, int(round(cx - (max(26.0, bw * 0.90) if bh < 65.0 else max(3.0 + 0.5 * bw, bw * 0.58)))))
+    hi_x2 = min(img_w, int(round(cx + (max(26.0, bw * 0.90) if bh < 65.0 else max(3.0 + 0.5 * bw, bw * 0.58)))))
+    if bh >= 16.0 and hi_x2 > hi_x1 and hi_y2 > hi_y1:
+        hi_slice = image_bgr[hi_y1:hi_y2, hi_x1:hi_x2]
         e_hi, a_hi = _count_enemy_ally_pixels(hi_slice, mode)
         hi_area = int(hi_slice.shape[0] * hi_slice.shape[1])
-        if a_hi >= 6 and e_hi <= 2 and (hi_area <= 0 or (a_hi / float(hi_area)) <= 0.65) and a_hi >= e_hi * 2:
-            a_oh = max(a_oh, a_hi)
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            e_hi = _suppress_painted_wall_red(hi_slice, e_hi)
+        hi_ratio = (a_hi / float(hi_area)) if hi_area > 0 else 0.0
+        if a_hi >= 6 and e_hi <= max(6, a_hi // 6) and hi_ratio <= 0.65 and a_hi >= e_hi * 2:
+            if a_hi > a_oh:
+                a_oh = a_hi
+                oh_src_area = hi_area
             if e_hi <= 2:
                 e_oh = min(e_oh, e_hi)
 
@@ -227,6 +314,8 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
             strips.append(image_bgr[iy1:sh_y2, max(ix1, ix2 - max(pad_x + 2, int(round(0.22 * bw)))):ix2])
         for strip in strips:
             e_s, a_s = _count_enemy_ally_pixels(strip, mode)
+            if mode in {"ow2_enemy_red", "generic_ally"}:
+                e_s = _suppress_painted_wall_red(strip, e_s)
             e_edge += e_s
             a_edge += a_s
 
@@ -234,8 +323,28 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
     min_oh_enemy = 4 if bh < 65.0 else 5
 
     # Suppress false positive cyan sky filling almost the entire overhead ROI with zero edge outline.
-    if oh_area > 0 and (a_oh / float(oh_area)) > 0.72 and a_edge < 4:
+    if oh_src_area > 0 and (a_oh / float(oh_src_area)) > 0.72 and a_edge < 4:
         a_oh = 0
+
+    # 3. Wallhack / shield glowing cyan or mint-teal silhouette fill inside the torso.
+    if (ix2 - ix1) >= 10 and (iy2 - iy1) >= 10:
+        in_x1 = max(0, int(round(x1 + 0.10 * bw)))
+        in_x2 = min(img_w, int(round(x2 - 0.10 * bw)))
+        in_y1 = max(0, int(round(y1 + 0.08 * bh)))
+        in_y2 = min(img_h, int(round(y2 - 0.08 * bh)))
+        if in_x2 > in_x1 and in_y2 > in_y1:
+            glow_px, glow_area = _wallhack_glow_pixels(image_bgr[in_y1:in_y2, in_x1:in_x2])
+            if (
+                (e_oh <= 6 and e_edge <= 18 and glow_px >= max(16, int(glow_area * 0.08)))
+                or (glow_area > 0 and glow_px >= max(80, int(glow_area * 0.40)) and glow_px >= (e_oh + e_edge) * 6)
+            ):
+                return "ally"
+
+    # Strong non-sky overhead teammate nameplate/chevron overrides red-costume trims
+    # unless crisp overhead enemy HP pixels AND strong enemy red outline indicate a real enemy
+    # crossing a blue weapon beam/barrier.
+    if a_oh >= 16 and e_oh <= max(8, a_oh // 6) and e_edge <= max(45, a_oh * 2):
+        return "ally"
 
     if e_oh >= min_oh_enemy and (
         (a_oh <= 2 and a_edge <= max(22, e_oh * 3))
@@ -264,6 +373,7 @@ def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float
     hx1, hy1, hx2, hy2 = (float(v) for v in head_xyxy)
     hw = max(1.0, hx2 - hx1)
     hh = max(1.0, hy2 - hy1)
+    hcx = 0.5 * (hx1 + hx2)
 
     ix1 = max(0, int(round(hx1 - max(8.0, 1.1 * hw))))
     ix2 = min(img_w, int(round(hx2 + max(8.0, 1.1 * hw))))
@@ -277,6 +387,23 @@ def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float
         oh_slice = image_bgr[oh_y1:oh_y2, ix1:ix2]
         e_oh, a_oh = _count_enemy_ally_pixels(oh_slice, mode)
         oh_area = int(oh_slice.shape[0] * oh_slice.shape[1])
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            e_oh = _suppress_painted_wall_red(oh_slice, e_oh)
+
+    # Extended wide nameplate scan for wallhack/crouched/small isolated heads whose blue nameplate floats higher.
+    hi_y1 = max(0, int(round(hy1 - max(48.0, 6.8 * hh))))
+    hi_y2 = min(img_h, int(round(hy1 + 2.0)))
+    hi_x1 = max(0, int(round(hcx - max(24.0, 2.6 * hw))))
+    hi_x2 = min(img_w, int(round(hcx + max(24.0, 2.6 * hw))))
+    e_hi = 0
+    a_hi = 0
+    hi_area = 0
+    if hi_x2 > hi_x1 and hi_y2 > hi_y1:
+        hi_slice = image_bgr[hi_y1:hi_y2, hi_x1:hi_x2]
+        e_hi, a_hi = _count_enemy_ally_pixels(hi_slice, mode)
+        hi_area = int(hi_slice.shape[0] * hi_slice.shape[1])
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            e_hi = _suppress_painted_wall_red(hi_slice, e_hi)
 
     e_halo = 0
     a_halo = 0
@@ -285,10 +412,16 @@ def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float
     by1 = max(0, int(round(hy1 - 4)))
     by2 = min(img_h, int(round(hy2 + 4)))
     if bx2 > bx1 and by2 > by1:
-        e_halo, a_halo = _count_enemy_ally_pixels(image_bgr[by1:by2, bx1:bx2], mode)
+        halo_sl = image_bgr[by1:by2, bx1:bx2]
+        e_halo, a_halo = _count_enemy_ally_pixels(halo_sl, mode)
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            e_halo = _suppress_painted_wall_red(halo_sl, e_halo)
 
     if oh_area > 0 and (a_oh / float(oh_area)) > 0.72 and a_halo < 3:
         a_oh = 0
+
+    if a_hi >= 16 and (hi_area <= 0 or (a_hi / float(hi_area)) <= 0.58) and e_hi <= max(4, a_hi // 8) and e_halo <= 6:
+        return "ally"
 
     if e_oh >= 4 and e_oh >= max(4, int(a_oh * 1.5)):
         return "enemy"
@@ -769,19 +902,32 @@ def filter_ally_and_viewmodel_with_reasons(
             if body_status.get(pi) == "ally":
                 memory.record_confirmed(boxes_xyxy[pi], ts, is_head_only=False)
 
-    # 4. Suppress nested body-split fragments lying inside a confirmed ally box,
-    #    and recover 1-frame icon dropouts via spatio-temporal AllyMemory.
+    # 4. Suppress nested body-split fragments AND headless protruding limb/weapon fragments
+    #    attached to a confirmed ally box, and recover 1-frame icon dropouts via AllyMemory.
     ally_bodies_for_occ = list(confirmed_ally_bodies)
     for pi in player_indices:
         if pi in reasons or body_status.get(pi) != "unknown":
             continue
         b = boxes_xyxy[pi]
         b_area = max(1e-6, _box_area(b))
+        bw = max(1.0, float(b[2]) - float(b[0]))
+        bh = max(1.0, float(b[3]) - float(b[1]))
         is_frag = False
         for ab in confirmed_ally_bodies:
             if (_box_inter_area(b, ab) / b_area) >= 0.62:
                 is_frag = True
                 break
+            if not owned_heads[pi]:
+                ab_area = max(1e-6, _box_area(ab))
+                ab_w = max(1.0, float(ab[2]) - float(ab[0]))
+                ab_h = max(1.0, float(ab[3]) - float(ab[1]))
+                if b_area <= ab_area * 1.15 and bw <= ab_w * 1.10:
+                    iy = max(0.0, min(float(b[3]), float(ab[3])) - max(float(b[1]), float(ab[1])))
+                    y_cov = iy / max(1.0, min(bh, ab_h))
+                    h_gap = max(0.0, max(float(b[0]), float(ab[0])) - min(float(b[2]), float(ab[2])))
+                    if y_cov >= 0.45 and h_gap <= max(10.0, ab_w * 0.28):
+                        is_frag = True
+                        break
         if is_frag:
             reasons[pi] = "ally_fragment"
             body_status[pi] = "ally"
@@ -818,9 +964,9 @@ def filter_ally_and_viewmodel_with_reasons(
                     h_conf = float(confidences[hi])
                 except (TypeError, ValueError):
                     h_conf = 1.0
-                if h_conf < 0.45:
-                    # Low-confidence standalone OW2 head without any body box or enemy outline
-                    # is typically a 2D hero portrait icon on walls/HUD or spray decal.
+                if h_conf < 0.56:
+                    # Standalone OW2 head without any body box or enemy outline
+                    # is typically a 2D hero portrait icon or static statue/spray decal.
                     reasons[hi] = "hud_icon"
 
     # 7. Suppress enemies completely blocked behind a foreground ally torso (no

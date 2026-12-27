@@ -2340,6 +2340,63 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
         r1 = ctrl_ar.step_recoil_only(timestamp=t0 + 0.355, firing=True, active=True)
         self.assertGreater(r1.move_y, 0)
 
+    def test_ow2_wall_red_ally_wallhack_silhouettes_and_protruding_limb_fragments(self):
+        from logic.team_filter import classify_ow2_box, filter_ally_and_viewmodel_with_reasons
+
+        img = np.full((416, 416, 3), 25, dtype=np.uint8)
+        # 1. Background warm painted terracotta/red wall behind ally (like Nepal/Lijiang walls: BGR ~(39, 36, 134)).
+        img[10:260, 10:120] = (39, 36, 134)
+        # Ally at [20, 80, 74, 220] with blue nameplate & chevron shifted toward its left torso [24..50] -> MUST beat painted red wall!
+        img[56:64, 24:50] = (200, 160, 38)
+        # Protruding headless arm fragment from ally at [70, 95, 96, 175] with zero overhead tag -> MUST become ally_fragment!
+
+        # 2. Glowing cyan wallhack teammate silhouette behind wall (BGR=(253, 253, 81)), no nameplate needed.
+        img[265:355, 45:88] = (253, 253, 81)
+
+        # 3. Mint-teal group/party wallhack teammate silhouette (BGR=(226, 255, 199), hue ~150).
+        img[265:350, 130:175] = (226, 255, 199)
+
+        # 4. Small crouched/wallhack box [220, 217, 240, 255] (bh=38 < 40) with high elevated blue nameplate at y=166..178.
+        img[166:178, 206:254] = (195, 150, 90)
+        img[205:213, 226:234] = (25, 120, 190)  # injured orange chevron
+
+        # 5. Real enemy at [310, 120, 355, 215] with bright neon crimson outline & HP bar, EVEN crossed by a bright blue weapon beam!
+        img[100:108, 316:349] = (30, 22, 235)   # crimson HP bar
+        img[120:215, 310:314] = (30, 22, 235)   # left neon enemy outline
+        img[120:215, 351:355] = (30, 22, 235)   # right neon enemy outline
+        img[112:120, 305:370] = (240, 185, 40)  # blue laser/beam slicing right through overhead/upper chest!
+
+        # 6. Static zero-red statue head [350, 316, 370, 340] at conf=0.51 (no owning body) -> suppressed as hud_icon!
+        img[316:340, 350:370] = (130, 130, 130)
+
+        boxes = [
+            [20.0, 80.0, 74.0, 220.0],    # 0: Ally in front of red painted wall
+            [70.0, 95.0, 96.0, 175.0],    # 1: Protruding headless arm fragment of ally 0
+            [45.0, 265.0, 88.0, 355.0],   # 2: Cyan wallhack silhouette
+            [130.0, 265.0, 175.0, 350.0], # 3: Mint-teal group wallhack silhouette
+            [220.0, 217.0, 240.0, 255.0], # 4: Small box with floating high blue nameplate
+            [310.0, 120.0, 355.0, 215.0], # 5: True enemy crossed by blue weapon beam -> MUST STAY!
+            [350.0, 316.0, 370.0, 340.0], # 6: Static neutral stone statue head (conf=0.51) -> suppressed
+        ]
+        classes = [0, 0, 0, 0, 0, 0, 1]
+        confs = [0.70, 0.38, 0.36, 0.32, 0.24, 0.68, 0.51]
+
+        self.assertEqual(classify_ow2_box(img, boxes[0], "ow2_enemy_red"), "ally")
+        self.assertEqual(classify_ow2_box(img, boxes[2], "ow2_enemy_red"), "ally")
+        self.assertEqual(classify_ow2_box(img, boxes[3], "ow2_enemy_red"), "ally")
+        self.assertEqual(classify_ow2_box(img, boxes[4], "ow2_enemy_red"), "ally")
+
+        reasons = filter_ally_and_viewmodel_with_reasons(
+            boxes, classes, img, mode="ow2_enemy_red", filter_viewmodel=False, confidences=confs, now=1.0
+        )
+        self.assertEqual(reasons.get(0), "ally")
+        self.assertEqual(reasons.get(1), "ally_fragment")
+        self.assertEqual(reasons.get(2), "ally")
+        self.assertEqual(reasons.get(3), "ally")
+        self.assertEqual(reasons.get(4), "ally")
+        self.assertNotIn(5, reasons)
+        self.assertEqual(reasons.get(6), "hud_icon")
+
 
 if __name__ == "__main__":
     unittest.main()
