@@ -299,11 +299,15 @@ class Capture(threading.Thread):
 
     def _sleep_until_next_frame(self, next_frame_at):
         next_frame_at += self._frame_interval
-        sleep_for = next_frame_at - time.perf_counter()
+        now = time.perf_counter()
+        sleep_for = next_frame_at - now
         if sleep_for > 0:
-            time.sleep(sleep_for)
+            if sleep_for > 0.0020:
+                time.sleep(sleep_for - 0.0014)
+            while time.perf_counter() < next_frame_at:
+                time.sleep(0)
         else:
-            next_frame_at = time.perf_counter()
+            next_frame_at = now
         return next_frame_at
 
     def get_new_frame(self):

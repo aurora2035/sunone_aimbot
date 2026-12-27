@@ -1983,5 +1983,208 @@ class TestTensorRTExportAndAutoRebuild(unittest.TestCase):
                 cfg.ai_model_image_size = orig_sz
 
 
+class TestCommercialGradeUpgrades(unittest.TestCase):
+    def test_session_diag_prunes_oldest_runs_by_count_and_size(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            old_dirs = []
+            for i in range(5):
+                d = root / f"run_20261201_00000{i}"
+                d.mkdir(parents=True)
+                f = d / "events.jsonl"
+                f.write_bytes(b"x" * 20480)  # 20 KB each
+                mtime = time.time() - (1000 - i * 100)
+                os.utime(d, (mtime, mtime))
+                os.utime(f, (mtime, mtime))
+                old_dirs.append(d)
+
+            rec = SessionDiagRecorder()
+            try:
+                cur_dir = rec.enable(
+                    base_dir=root,
+                    max_runs=3,
+                    max_total_mb=0.05,  # ~51 KB cap -> keeps newest <=2 old dirs + 1 new dir
+                )
+                self.assertIsNotNone(cur_dir)
+                self.assertTrue(cur_dir.exists())
+                remaining = sorted(p.name for p in root.iterdir() if p.is_dir() and p.name.startswith("run_"))
+                self.assertLessEqual(len(remaining), 3)
+                # Oldest dirs must be evicted first, newest preserved.
+                self.assertNotIn("run_20261201_000000", remaining)
+                self.assertNotIn("run_20261201_000001", remaining)
+                self.assertIn("run_20261201_000004", remaining)
+            finally:
+                rec.stop(timeout=1.0)
+
+    def test_run_resolves_size_mismatched_engine_via_sidecar_without_clobbering_primary(self):
+        import importlib
+        import struct
+
+        run_mod = importlib.import_module("run")
+        from logic.config_watcher import cfg
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            pt_file = td_path / "model.pt"
+            eng640 = td_path / "model.engine"
+            sidecar416 = td_path / "model_416.engine"
+            pt_file.write_bytes(b"pt_bytes")
+
+            def _make_header_bytes(sz: int) -> bytes:
+                meta = json.dumps({"imgsz": [sz, sz], "args": {"dynamic": False, "nms": False}}).encode("utf-8")
+                return struct.pack("<I", len(meta)) + meta + f"PLAN_{sz}".encode("ascii")
+
+            orig_640_bytes = _make_header_bytes(640)
+            eng640.write_bytes(orig_640_bytes)
+
+            exports = []
+
+            class _SidecarYolo:
+                def __init__(self, path, task="detect"):
+                    self.path = str(path)
+
+                def export(self, **kwargs):
+                    exports.append((self.path, kwargs.get("imgsz")))
+                    out_eng = pathlib.Path(self.path).with_suffix(".engine")
+                    out_eng.write_bytes(_make_header_bytes(int(kwargs["imgsz"])))
+                    return str(out_eng)
+
+            orig_sz = cfg.ai_model_image_size
+            orig_dev = cfg.AI_device
+            try:
+                cfg.ai_model_image_size = 416
+                cfg.AI_device = 0
+                with patch.object(run_mod, "YOLO", _SidecarYolo), \
+                     patch.object(run_mod.torch.cuda, "is_available", return_value=True):
+                    resolved1 = run_mod._resolve_engine_path(str(eng640))
+                    # Second resolution hits existing sidecar cache without exporting again.
+                    resolved2 = run_mod._resolve_engine_path(str(eng640))
+
+                self.assertEqual(pathlib.Path(resolved1), sidecar416)
+                self.assertEqual(pathlib.Path(resolved2), sidecar416)
+                self.assertEqual(len(exports), 1)
+                self.assertEqual(exports[0][1], 416)
+                self.assertEqual(eng640.read_bytes(), orig_640_bytes)
+                self.assertTrue(pt_file.exists())
+                # Ensure no leftover temp files remain.
+                self.assertFalse((td_path / "model_416.tmp.pt").exists())
+            finally:
+                cfg.ai_model_image_size = orig_sz
+                cfg.AI_device = orig_dev
+
+    def test_aim_controller_coast_ads_and_recoil_y_damping(self):
+        # 1. Coasting bridges 2-frame detection dropout on fast moving target cleanly.
+        p = AimParameters(
+            mode="angular",
+            yaw_deg_per_count=0.0066,
+            sensitivity=15.0,
+            horizontal_fov_deg=103.0,
+            monitor_width=2560,
+            monitor_height=1440,
+            capture_width=416,
+            capture_height=416,
+            smoothing=0.65,
+            min_speed_multiplier=1.0,
+            max_speed_multiplier=1.5,
+            input_lag_ms=8.0,
+            max_counts_per_frame=80.0,
+            lock_strength=0.90,
+            coast_ms=38.0,
+        )
+        ctrl = AimController(p)
+        dt = 1.0 / 90.0
+        pending = []
+        cam_x = 0.0
+        cam_y = 0.0
+        for i in range(18):
+            t_cap = i * dt
+            still = []
+            for vt, dx, dy in pending:
+                if vt <= t_cap:
+                    cam_x += dx
+                    cam_y += dy
+                else:
+                    still.append((vt, dx, dy))
+            pending = still
+            wx = 36.0 * t_cap
+            rx = wx - cam_x
+            ox, _ = ctrl.angle_to_pixel_offset(rx, 0.0)
+            out = ctrl.process(208.0 + ox, 208.0, 1, timestamp=t_cap, sent_time=t_cap + 0.005, active=True)
+            pending.append((t_cap + 0.017, out.move_x / ctrl._counts_per_deg_x, out.move_y / ctrl._counts_per_deg_y))
+
+        # Now drop detection for 2 frames (t=18*dt, 19*dt <= 38ms coast window): must emit rightward coasting moves!
+        c1 = ctrl.coast(timestamp=18 * dt, sent_time=18 * dt + 0.004, active=True)
+        c2 = ctrl.coast(timestamp=19 * dt, sent_time=19 * dt + 0.004, active=True)
+        self.assertGreater(c1.move_x, 0)
+        self.assertGreater(c2.move_x, 0)
+        # Past coast_ms (> 38ms): stops cleanly at 0.
+        c_exp = ctrl.coast(timestamp=17 * dt + 0.055, active=True)
+        self.assertEqual(c_exp.move_x, 0)
+        self.assertEqual(c_exp.move_y, 0)
+        self.assertAlmostEqual(ctrl.eff_gain_scale, 1.0, places=2)
+
+        # 2. ADS scaling attenuates output cleanly on toggle without causing eff_gain_scale overshoot.
+        p_ads = AimParameters(
+            mode="angular", yaw_deg_per_count=0.0066, sensitivity=15.0,
+            horizontal_fov_deg=103.0, monitor_width=2560, monitor_height=1440,
+            capture_width=416, capture_height=416, smoothing=0.65,
+            ads_scale=0.45,
+        )
+        ctrl_hip = AimController(p_ads)
+        ctrl_ads = AimController(p_ads)
+        ox_d, _ = ctrl_hip.angle_to_pixel_offset(3.0, 0.0)
+        o_hip = ctrl_hip.process(208.0 + ox_d, 208.0, 1, timestamp=1.0, active=True, ads_active=False)
+        o_ads = ctrl_ads.process(208.0 + ox_d, 208.0, 1, timestamp=1.0, active=True, ads_active=True)
+        self.assertAlmostEqual(o_ads.move_x / max(1, o_hip.move_x), 0.45, delta=0.06)
+
+        # 3. Recoil Y damping suppresses downward (+Y) velocity feedforward while firing.
+        import copy
+        p_rec = AimParameters(
+            mode="angular", yaw_deg_per_count=0.0066, sensitivity=15.0,
+            horizontal_fov_deg=103.0, monitor_width=2560, monitor_height=1440,
+            capture_width=416, capture_height=416, smoothing=0.65,
+            input_lag_ms=8.0, prediction_frames=1.5, prediction_max_ms=65.0,
+            recoil_y_damp=0.80,
+        )
+        c_nofire = AimController(p_rec)
+        cam_r_y = 0.0
+        for k in range(8):
+            t_k = 10.0 + k * (1.0 / 60.0)
+            wy_k = -0.3 + 25.0 * (k / 60.0)
+            _, oy_k = c_nofire.angle_to_pixel_offset(0.0, wy_k - cam_r_y)
+            ok_nf = c_nofire.process(208.0, 208.0 + oy_k, 7, timestamp=t_k, sent_time=t_k, active=True, firing=False)
+            cam_r_y += ok_nf.move_y / c_nofire._counts_per_deg_y
+        c_fire = copy.deepcopy(c_nofire)
+        t_last = 10.0 + 8 * (1.0 / 60.0)
+        wy_last = -0.3 + 25.0 * (8 / 60.0)
+        _, oy_last = c_nofire.angle_to_pixel_offset(0.0, wy_last - cam_r_y)
+        o_nf = c_nofire.process(208.0, 208.0 + oy_last, 7, timestamp=t_last, sent_time=t_last, active=True, firing=False)
+        o_f = c_fire.process(208.0, 208.0 + oy_last, 7, timestamp=t_last, sent_time=t_last, active=True, firing=True)
+        # Identical prior state: firing=True with recoil_y_damp must emit strictly less downward (+Y) lead & move than firing=False.
+        self.assertLess(o_f.predicted_y, o_nf.predicted_y)
+        self.assertLess(o_f.move_y, o_nf.move_y)
+
+    def test_native_trt_detector_end_to_end_on_available_engine(self):
+        root = pathlib.Path(__file__).resolve().parent.parent
+        eng_path = root / "models" / "sunxds_0.8.0.engine"
+        if not eng_path.is_file():
+            self.skipTest("Local sunxds_0.8.0.engine not built on this machine")
+        import torch
+        if not torch.cuda.is_available():
+            self.skipTest("CUDA unavailable")
+        try:
+            import tensorrt  # noqa: F401
+        except Exception:
+            self.skipTest("TensorRT unavailable")
+
+        from logic.trt_detector import NativeTRTDetector
+        det = NativeTRTDetector(eng_path, device_index=0)
+        frame = np.zeros((416, 416, 3), dtype=np.uint8)
+        res = det.predict_frame(frame, conf=0.2, iou=0.50, max_det=32)
+        self.assertTrue(hasattr(res, "boxes"))
+        self.assertEqual(res.boxes.xyxy.shape[1], 4)
+        self.assertIn("inference", res.speed)
+
+
 if __name__ == "__main__":
     unittest.main()

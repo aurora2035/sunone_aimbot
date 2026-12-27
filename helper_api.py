@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import os
+
+os.environ.setdefault("YOLO_OFFLINE", "true")
+os.environ.setdefault("YOLO_AUTOINSTALL", "false")
+os.environ.setdefault("ULTRALYTICS_ANALYTICS", "false")
+
 import configparser
 import json
-import os
 import platform
 import secrets
 import subprocess

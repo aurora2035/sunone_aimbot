@@ -117,6 +117,9 @@ class AimParameters:
     reaction_delay_ms: float = 0.0
     humanize_jitter: float = 0.15
     lock_strength: float = 0.50
+    coast_ms: float = 0.0
+    ads_scale: float = 1.0
+    recoil_y_damp: float = 0.0
 
     def sanitized(self) -> "AimParameters":
         """Return a copy with safe values; never raises on bad config input."""
@@ -164,6 +167,9 @@ class AimParameters:
         p.reaction_delay_ms = _clamp(_finite(p.reaction_delay_ms, 0.0), 0.0, 500.0)
         p.humanize_jitter = _clamp(_finite(p.humanize_jitter, 0.15), 0.0, 2.0)
         p.lock_strength = normalize_lock_strength(p.lock_strength)
+        p.coast_ms = _clamp(_finite(p.coast_ms, 0.0), 0.0, 160.0)
+        p.ads_scale = _clamp(_finite(p.ads_scale, 1.0), 0.05, 5.0)
+        p.recoil_y_damp = _clamp(_finite(p.recoil_y_damp, 0.0), 0.0, 0.90)
         return p
 
 
@@ -304,6 +310,10 @@ class AimController:
         self._humanize_phase = 0.0
         self._moves: deque[_MoveEntry] = deque(maxlen=64)
         self._vel_samples: deque[tuple[float, float, float]] = deque(maxlen=12)
+        self._last_ads_active: bool = False
+        self._last_eff_cpd_x: float = 0.0
+        self._last_eff_cpd_y: float = 0.0
+        self._last_coast_ts: Optional[float] = None
         self.last_output = AimOutput()
 
     def clear_target(self) -> None:
@@ -314,8 +324,10 @@ class AimController:
         """Undo the camera estimate for counts a backend did not deliver."""
         if move_x == 0 and move_y == 0:
             return
-        dx_deg = (move_x / self._counts_per_deg_x) * self.eff_gain_scale
-        dy_deg = (move_y / self._counts_per_deg_y) * self.eff_gain_scale
+        cpd_x = self._last_eff_cpd_x if self._last_eff_cpd_x > 1e-6 else (self._counts_per_deg_x / max(self.eff_gain_scale, 1e-6))
+        cpd_y = self._last_eff_cpd_y if self._last_eff_cpd_y > 1e-6 else (self._counts_per_deg_y / max(self.eff_gain_scale, 1e-6))
+        dx_deg = move_x / cpd_x
+        dy_deg = move_y / cpd_y
         self.camera_angle_x -= dx_deg
         self.camera_angle_y -= dy_deg
         popped = False
@@ -503,6 +515,8 @@ class AimController:
         sent_time: Optional[float] = None,
         active: bool = True,
         aim_part: Optional[str] = None,
+        ads_active: bool = False,
+        firing: bool = False,
     ) -> AimOutput:
         """Compute the relative mouse counts for one captured frame.
 
@@ -556,8 +570,12 @@ class AimController:
             bypass_humanize,
         ) = self._adhesion_profile()
 
-        eff_cpd_x = counts_per_deg_x / self.eff_gain_scale
-        eff_cpd_y = counts_per_deg_y / self.eff_gain_scale
+        ads_mult = p.ads_scale if (ads_active and p.ads_scale > 0.0) else 1.0
+        eff_cpd_x = (counts_per_deg_x / self.eff_gain_scale) * ads_mult
+        eff_cpd_y = (counts_per_deg_y / self.eff_gain_scale) * ads_mult
+        self._last_eff_cpd_x = eff_cpd_x
+        self._last_eff_cpd_y = eff_cpd_y
+        self._last_coast_ts = None
 
         sx, sy = self.pixel_offset_to_angle(p.meas_noise_px, p.meas_noise_px)
         sigma_x = max(1e-4, abs(sx))
@@ -589,13 +607,20 @@ class AimController:
             self.last_output = out
             return out
 
+        ads_changed = (not target_changed) and (bool(ads_active) != self._last_ads_active) and (abs(p.ads_scale - 1.0) > 1e-4)
+        self._last_ads_active = bool(ads_active)
         gap_reset = (not target_changed) and (dt * 1000.0 > p.reset_gap_ms)
         part_changed = (
             not target_changed
             and not gap_reset
-            and aim_part is not None
-            and self._last_aim_part is not None
-            and aim_part != self._last_aim_part
+            and (
+                ads_changed
+                or (
+                    aim_part is not None
+                    and self._last_aim_part is not None
+                    and aim_part != self._last_aim_part
+                )
+            )
         )
         coh_scale = 1.0
         if target_changed or gap_reset:
@@ -1210,6 +1235,10 @@ class AimController:
 
         vx_eff = self.vel_x_deg_s * vel_scale
         vy_eff = self.vel_y_deg_s * vel_scale
+        if firing and p.recoil_y_damp > 0.0 and vy_eff > 0.0:
+            # Weapon recoil lifts camera upward, appearing as downward (+Y) target motion;
+            # damp downward Y feedforward while firing so recoil bursts never yank aim at feet.
+            vy_eff *= max(0.10, 1.0 - p.recoil_y_damp)
 
         lead_x = vx_eff * horizon_s
         lead_y = vy_eff * horizon_s
@@ -1369,3 +1398,102 @@ class AimController:
         )
         self.last_output = output
         return output
+
+    def coast(
+        self,
+        timestamp: Optional[float] = None,
+        sent_time: Optional[float] = None,
+        active: bool = True,
+        ads_active: bool = False,
+    ) -> AimOutput:
+        """Brief inertial dead-reckoning step when a moving target drops out for 1-3 frames."""
+        p = self.params
+        if (
+            (not active)
+            or p.coast_ms <= 0.0
+            or self.target_key is None
+            or self.last_time is None
+            or self.eff_gain_scale >= 1.50
+            or self._osc_cooldown_x > 0
+            or self._osc_cooldown_y > 0
+            or len(self._vel_samples) < 2
+        ):
+            return AimOutput()
+
+        cap_time = time.perf_counter() if timestamp is None else float(timestamp)
+        age_s = cap_time - self.last_time
+        if age_s <= 0.0 or age_s * 1000.0 > p.coast_ms:
+            return AimOutput()
+
+        spd = math.hypot(self.vel_x_deg_s, self.vel_y_deg_s)
+        if spd < 8.0:
+            return AimOutput()
+
+        prev_ts = self._last_coast_ts if self._last_coast_ts is not None else self.last_time
+        coast_dt = cap_time - prev_ts
+        if coast_dt <= 0.0 or coast_dt > 0.045:
+            return AimOutput()
+        self._last_coast_ts = cap_time
+
+        ads_mult = p.ads_scale if (ads_active and p.ads_scale > 0.0) else 1.0
+        eff_cpd_x = (self._counts_per_deg_x / self.eff_gain_scale) * ads_mult
+        eff_cpd_y = (self._counts_per_deg_y / self.eff_gain_scale) * ads_mult
+        self._last_eff_cpd_x = eff_cpd_x
+        self._last_eff_cpd_y = eff_cpd_y
+
+        decay = math.exp(-age_s / 0.045) * _clamp(self._coh_scale, 0.35, 1.0)
+        vx_c = self.vel_x_deg_s * decay
+        vy_c = self.vel_y_deg_s * decay
+        cmd_cnt_x = vx_c * coast_dt * eff_cpd_x
+        cmd_cnt_y = vy_c * coast_dt * eff_cpd_y
+
+        self._pre_step_pending_x = self.pending_x
+        self._pre_step_pending_y = self.pending_y
+        if abs(cmd_cnt_x) < 0.10:
+            move_x = 0
+        else:
+            if self.pending_x * cmd_cnt_x < 0.0:
+                self.pending_x = 0.0
+            self.pending_x += cmd_cnt_x
+            move_x = int(math.trunc(self.pending_x))
+            self.pending_x = _clamp(self.pending_x - move_x, -0.9999, 0.9999)
+
+        if abs(cmd_cnt_y) < 0.10:
+            move_y = 0
+        else:
+            if self.pending_y * cmd_cnt_y < 0.0:
+                self.pending_y = 0.0
+            self.pending_y += cmd_cnt_y
+            move_y = int(math.trunc(self.pending_y))
+            self.pending_y = _clamp(self.pending_y - move_y, -0.9999, 0.9999)
+
+        if p.max_counts_per_frame > 0.0:
+            limit = int(p.max_counts_per_frame)
+            peak = max(abs(move_x), abs(move_y))
+            if peak > limit > 0:
+                scale = limit / float(peak)
+                move_x = max(-limit, min(limit, int(round(move_x * scale))))
+                move_y = max(-limit, min(limit, int(round(move_y * scale))))
+                self.pending_x = 0.0
+                self.pending_y = 0.0
+
+        now = cap_time if sent_time is None else float(sent_time)
+        dx_deg = move_x / eff_cpd_x
+        dy_deg = move_y / eff_cpd_y
+        self.camera_angle_x += dx_deg
+        self.camera_angle_y += dy_deg
+        if move_x != 0 or move_y != 0:
+            self._moves.append(_MoveEntry(now, dx_deg, dy_deg, False))
+
+        out = AimOutput(
+            move_x=move_x,
+            move_y=move_y,
+            predicted_x=p.capture_width / 2.0,
+            predicted_y=p.capture_height / 2.0,
+            velocity_x_deg_s=vx_c,
+            velocity_y_deg_s=vy_c,
+            dt_ms=coast_dt * 1000.0,
+            target_changed=False,
+        )
+        self.last_output = out
+        return out

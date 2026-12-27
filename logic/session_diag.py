@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform as _stdlib_platform
 import queue
+import shutil
 import threading
 import time
 from typing import Any, Optional
@@ -155,6 +156,36 @@ class SessionDiagRecorder:
         self._seg_manual_mode: bool = False
 
     # -------------------------------------------------------------- lifecycle
+    @staticmethod
+    def _prune_old_runs(root: Path, max_runs: int = 16, max_total_bytes: int = 900 * 1024 * 1024) -> None:
+        if max_runs <= 0 and max_total_bytes <= 0:
+            return
+        try:
+            runs = [p for p in root.iterdir() if p.is_dir() and p.name.startswith("run_")]
+        except OSError:
+            return
+        if not runs:
+            return
+        runs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        # Keep the newest run directories up to max_runs and max_total_bytes.
+        kept: list[Path] = []
+        total_bytes = 0
+        for rdir in runs:
+            try:
+                sz = sum(f.stat().st_size for f in rdir.rglob("*") if f.is_file())
+            except OSError:
+                sz = 0
+            over_count = max_runs > 0 and len(kept) >= max_runs
+            over_bytes = max_total_bytes > 0 and kept and (total_bytes + sz > max_total_bytes)
+            if over_count or over_bytes:
+                try:
+                    shutil.rmtree(rdir, ignore_errors=True)
+                except Exception:
+                    pass
+            else:
+                kept.append(rdir)
+                total_bytes += sz
+
     def enable(
         self,
         base_dir: str | Path = "logs",
@@ -163,11 +194,18 @@ class SessionDiagRecorder:
         mouse: Any = None,
         max_shots: int = 400,
         shot_interval_ms: float = 250.0,
+        max_runs: int = 16,
+        max_total_mb: float = 900.0,
     ) -> Optional[Path]:
         with self._lock:
             self._stop_locked(timeout=1.0)
             root = Path(base_dir)
             root.mkdir(parents=True, exist_ok=True)
+            self._prune_old_runs(
+                root,
+                max_runs=max(1, int(max_runs)),
+                max_total_bytes=int(max(0.0, float(max_total_mb)) * 1024 * 1024),
+            )
             stamp = datetime.datetime.now().strftime("run_%Y%m%d_%H%M%S")
             run_dir = root / stamp
             suffix = 1

@@ -86,6 +86,10 @@ OPTION_SPECS: list[tuple[str, str, str, Any]] = [
     ("Aim", "monitor_height", "int", 0),
     ("Aim", "aim_visibility_mode", "str", "off"),
     ("Aim", "aim_visibility_iou", "float", 0.15),
+    ("Aim", "aim_coast_ms", "float", 38.0),
+    ("Aim", "aim_ads_key", "str", "None"),
+    ("Aim", "aim_ads_scale", "float", 1.0),
+    ("Aim", "aim_recoil_y_damp", "float", 0.0),
 
     ("Hotkeys", "hotkey_targeting", "str", "None"),
     ("Hotkeys", "hotkey_lock_track", "str", "None"),

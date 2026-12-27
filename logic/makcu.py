@@ -641,7 +641,7 @@ class MakcuMouse:
                                     break
                     except Exception:
                         pass
-                    time.sleep(0.001)
+                    time.sleep(0.0003)
 
             if not chunks:
                 return None

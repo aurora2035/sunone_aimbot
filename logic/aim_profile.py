@@ -108,6 +108,9 @@ def build_parameters(
         reaction_delay_ms=_num({"v": getattr(cfg, "aim_reaction_delay_ms", 0.0)}, "v", 0.0),
         humanize_jitter=_num({"v": getattr(cfg, "aim_humanize_jitter", 0.15)}, "v", 0.15),
         lock_strength=lock_strength,
+        coast_ms=_num({"v": getattr(cfg, "aim_coast_ms", 0.0)}, "v", 0.0),
+        ads_scale=_num({"v": getattr(cfg, "aim_ads_scale", 1.0)}, "v", 1.0),
+        recoil_y_damp=_num({"v": getattr(cfg, "aim_recoil_y_damp", 0.0)}, "v", 0.0),
     )
     return params.sanitized()
 

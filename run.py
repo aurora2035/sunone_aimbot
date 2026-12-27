@@ -1,6 +1,12 @@
 from __future__ import annotations
 
 import os
+
+os.environ.setdefault("YOLO_OFFLINE", "true")
+os.environ.setdefault("YOLO_AUTOINSTALL", "false")
+os.environ.setdefault("ULTRALYTICS_ANALYTICS", "false")
+
+import shutil
 import time
 
 import torch
@@ -17,15 +23,33 @@ from logic.config_watcher import cfg
 from logic.checks import run_checks
 from logic.logger import logger
 from logic.platform import ensure_windows_dpi_awareness
+from logic.trt_detector import NativeTRTDetector, inspect_engine_input_hw
 
 
 def _device_name() -> str:
     return str(cfg.AI_device).strip().lower()
 
 
+def _cuda_device_index() -> int:
+    raw = _device_name()
+    if raw.startswith("cuda:"):
+        raw = raw.split(":", 1)[1]
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 0
+
+
 @torch.inference_mode()
 def perform_detection(model, image):
     """Run one detection on a single BGR frame and return the YOLO result."""
+    if isinstance(model, NativeTRTDetector):
+        return model.predict_frame(
+            image,
+            conf=float(cfg.AI_conf),
+            iou=0.50,
+            max_det=32,
+        )
     ai_device = _device_name()
     use_fp16 = "cpu" not in ai_device
     kwargs = dict(
@@ -66,8 +90,44 @@ def _can_rebuild_engine(model_path: str) -> str | None:
         return None
     if "cpu" in _device_name() or not torch.cuda.is_available():
         return None
-    pt_path = os.path.splitext(model_path)[0] + ".pt"
-    return pt_path if os.path.isfile(pt_path) else None
+    stem = os.path.splitext(model_path)[0]
+    pt_path = stem + ".pt"
+    if os.path.isfile(pt_path):
+        return pt_path
+    # Sidecar cache `<stem>_<sz>.engine` maps back to `<stem>.pt`
+    if "_" in os.path.basename(stem):
+        base_stem, suffix = stem.rsplit("_", 1)
+        if suffix.isdigit() and os.path.isfile(base_stem + ".pt"):
+            return base_stem + ".pt"
+    return None
+
+
+def _resolve_engine_path(model_path: str) -> str:
+    """Ensure `.engine` input resolution matches `cfg.ai_model_image_size` via sidecar caching."""
+    if not model_path.lower().endswith(".engine") or not os.path.isfile(model_path):
+        return model_path
+    req_sz = max(32, int(getattr(cfg, "ai_model_image_size", 640)))
+    hw = inspect_engine_input_hw(model_path)
+    if hw is None or hw == (req_sz, req_sz):
+        return model_path
+    stem = os.path.splitext(model_path)[0]
+    sidecar = f"{stem}_{req_sz}.engine"
+    if os.path.isfile(sidecar):
+        side_hw = inspect_engine_input_hw(sidecar)
+        if side_hw is None or side_hw == (req_sz, req_sz):
+            logger.info("[Runtime] Selected size-matched TensorRT engine '%s' for imgsz=%d", sidecar, req_sz)
+            return sidecar
+    pt_path = _can_rebuild_engine(model_path)
+    if not pt_path:
+        return model_path
+    logger.warning(
+        "[Runtime] '%s' input size is %s while ai_model_image_size=%d; building sidecar '%s'...",
+        model_path,
+        hw,
+        req_sz,
+        sidecar,
+    )
+    return _rebuild_engine_from_pt(sidecar, pt_path)
 
 
 def _rebuild_engine_from_pt(model_path: str, pt_path: str) -> str:
@@ -89,23 +149,67 @@ def _rebuild_engine_from_pt(model_path: str, pt_path: str) -> str:
         export_kwargs["quantize"] = 16
     else:
         export_kwargs["half"] = True
-    exported = str(YOLO(pt_path, task="detect").export(**export_kwargs))
-    onnx_sidecar = os.path.splitext(pt_path)[0] + ".onnx"
-    if os.path.isfile(onnx_sidecar):
-        try:
-            os.remove(onnx_sidecar)
-        except OSError:
-            pass
-    if exported and os.path.isfile(exported) and os.path.abspath(exported) != os.path.abspath(model_path):
-        os.replace(exported, model_path)
+
+    same_stem = os.path.splitext(os.path.abspath(model_path))[0] == os.path.splitext(os.path.abspath(pt_path))[0]
+    temp_pt = None
+    src_pt = pt_path
+    if not same_stem:
+        # Preserve existing `<stem>.pt` / `<stem>.engine` when building a sidecar sized `.engine`.
+        temp_pt = os.path.splitext(model_path)[0] + ".tmp.pt"
+        shutil.copyfile(pt_path, temp_pt)
+        src_pt = temp_pt
+
+    try:
+        exported = str(YOLO(src_pt, task="detect").export(**export_kwargs))
+        for tmp_sidecar in (os.path.splitext(src_pt)[0] + ".onnx", os.path.splitext(pt_path)[0] + ".onnx"):
+            if os.path.isfile(tmp_sidecar):
+                try:
+                    os.remove(tmp_sidecar)
+                except OSError:
+                    pass
+        if exported and os.path.isfile(exported) and os.path.abspath(exported) != os.path.abspath(model_path):
+            os.replace(exported, model_path)
+    finally:
+        if temp_pt and os.path.isfile(temp_pt):
+            try:
+                os.remove(temp_pt)
+            except OSError:
+                pass
     return model_path
 
 
 def _load_model_with_trt_recovery(model_path: str, warmup_image=None):
-    def _load_and_warm():
-        m = YOLO(model_path, task="detect")
+    active_path = _resolve_engine_path(model_path)
+
+    def _try_native_trt(target_path: str):
+        if not target_path.lower().endswith(".engine"):
+            return None
+        if "cpu" in _device_name() or cfg.AI_enable_AMD or not torch.cuda.is_available():
+            return None
+        if inspect_engine_input_hw(target_path) is None:
+            # Skip direct TRT path for dynamic/mocked dummy files that lack Ultralytics engine headers.
+            return None
+        det = NativeTRTDetector(target_path, device_index=_cuda_device_index())
         img = warmup_image
-        if img is None and model_path.lower().endswith(".engine"):
+        if img is None:
+            import numpy as np
+            sz = max(32, int(getattr(cfg, "ai_model_image_size", 640)))
+            img = np.zeros((sz, sz, 3), dtype=np.uint8)
+        perform_detection(det, img)
+        logger.info("[Runtime] Native CUDA-Graph TensorRT runner active (%s @ %dx%d)", target_path, det.model_w, det.model_h)
+        return det
+
+    def _load_and_warm(target_path: str):
+        try:
+            native_det = _try_native_trt(target_path)
+            if native_det is not None:
+                return native_det
+        except Exception as native_exc:
+            logger.debug("[Runtime] Native TRT fast-path unavailable (%s), trying Ultralytics backend", native_exc)
+
+        m = YOLO(target_path, task="detect")
+        img = warmup_image
+        if img is None and target_path.lower().endswith(".engine"):
             import numpy as np
             sz = max(32, int(getattr(cfg, "ai_model_image_size", 640)))
             img = np.zeros((sz, sz, 3), dtype=np.uint8)
@@ -116,21 +220,21 @@ def _load_model_with_trt_recovery(model_path: str, warmup_image=None):
             logger.info("[Runtime] Model warmup complete")
         return m
 
-    if not os.path.isfile(model_path):
-        pt_path = _can_rebuild_engine(model_path)
+    if not os.path.isfile(active_path):
+        pt_path = _can_rebuild_engine(active_path)
         if pt_path:
-            _rebuild_engine_from_pt(model_path, pt_path)
-        return _load_and_warm()
+            _rebuild_engine_from_pt(active_path, pt_path)
+        return _load_and_warm(active_path)
 
     try:
-        return _load_and_warm()
+        return _load_and_warm(active_path)
     except Exception as exc:
-        pt_path = _can_rebuild_engine(model_path)
+        pt_path = _can_rebuild_engine(active_path)
         if not pt_path:
             raise
         logger.warning(f"[Runtime] Existing TensorRT engine failed to load on this GPU ({exc}); rebuilding...")
-        _rebuild_engine_from_pt(model_path, pt_path)
-        return _load_and_warm()
+        _rebuild_engine_from_pt(active_path, pt_path)
+        return _load_and_warm(active_path)
 
 
 def warmup(model, image):

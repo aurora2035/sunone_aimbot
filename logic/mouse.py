@@ -332,6 +332,21 @@ class MouseThread:
             self._log_effective_parameters()
         self.setup_hardware()
 
+    def _is_ads_active(self) -> bool:
+        key_name = str(getattr(cfg, "aim_ads_key", "None") or "").strip()
+        if not key_name or key_name.lower() == "none":
+            return False
+        if float(getattr(cfg, "aim_ads_scale", 1.0) or 1.0) == 1.0:
+            return False
+        return bool(self._is_key_pressed(key_name))
+
+    def _is_firing_active(self, shooting_state: bool) -> bool:
+        if shooting_state:
+            return True
+        if float(getattr(cfg, "aim_recoil_y_damp", 0.0) or 0.0) <= 0.0:
+            return False
+        return bool(self._is_key_pressed("LeftMouseButton"))
+
     def notify_no_target(self, timestamp=None, grace_ms=None) -> bool:
         """Forget target identity once missing longer than the grace window.
 
@@ -347,6 +362,32 @@ class MouseThread:
             and eff_grace > 0.0
             and (now - self._last_target_seen_at) * 1000.0 <= eff_grace
         ):
+            ads_active = self._is_ads_active()
+            coast_out = self.controller.coast(
+                timestamp=now,
+                sent_time=time.perf_counter(),
+                active=True,
+                ads_active=ads_active,
+            )
+            if coast_out.move_x != 0 or coast_out.move_y != 0:
+                shooting_state = self.get_shooting_key_state()
+                lock_track_state = self.get_lock_track_key_state()
+                dispatched = self.move_mouse(
+                    coast_out.move_x,
+                    coast_out.move_y,
+                    bool(shooting_state or lock_track_state),
+                )
+                if not dispatched:
+                    self.controller.rollback_camera(coast_out.move_x, coast_out.move_y)
+                else:
+                    self.last_aim_output = coast_out
+                    cpd_x = self.controller._last_eff_cpd_x or (
+                        self.controller._counts_per_deg_x / max(self.controller.eff_gain_scale, 1e-6)
+                    )
+                    cpd_y = self.controller._last_eff_cpd_y or (
+                        self.controller._counts_per_deg_y / max(self.controller.eff_gain_scale, 1e-6)
+                    )
+                    self._recent_tracker_moves.append((now, coast_out.move_x / cpd_x, coast_out.move_y / cpd_y))
             return True
         self._last_target_seen_at = None
         self._recent_tracker_moves.clear()
@@ -428,6 +469,8 @@ class MouseThread:
         shooting_state = self.get_shooting_key_state()
         lock_track_state = self.get_lock_track_key_state()
         aim_active = self.is_aim_active()
+        ads_active = self._is_ads_active() if aim_active else False
+        firing_active = self._is_firing_active(shooting_state) if aim_active else False
         self.visualize_target(target_x, target_y, target_cls)
 
         # Trigger checks the geometric box bounds (not vertically shifted aim offset).
@@ -445,6 +488,8 @@ class MouseThread:
             sent_time=sent_time,
             active=aim_active,
             aim_part=aim_part,
+            ads_active=ads_active,
+            firing=firing_active,
         )
         self.last_aim_output = output
         self.last_dispatch_info = {}
