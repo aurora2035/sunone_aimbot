@@ -2937,6 +2937,49 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
         self.assertEqual(reasons.get(0), "hud_icon")
         self.assertNotIn(1, reasons)
 
+    def test_ow2_stacked_ally_plate_blue_floor_enemy_damage_arc_and_graffiti(self):
+        from logic.team_filter import classify_ow2_box, filter_ally_and_viewmodel_with_reasons
+        from logic.config_watcher import Config
+
+        # 1. Teammate with stacked white HP bar + cyan name above head against orange wall behind shoulders -> ally.
+        img1 = np.full((640, 640, 3), 40, dtype=np.uint8)
+        img1[75:88, 405:465] = (240, 240, 240)    # white segmented HP bar
+        img1[94:108, 408:462] = (235, 200, 30)    # cyan teammate name
+        img1[112:149, 400:475] = (35, 70, 215)    # orange/red wall & braid behind head
+        self.assertEqual(classify_ow2_box(img1, (394.0, 151.0, 481.0, 325.0), "ow2_enemy_red"), "ally")
+
+        # 2. Real enemy with crisp overhead red HP bar standing in bright cyan floor beam -> stays enemy!
+        img2 = np.full((640, 640, 3), 45, dtype=np.uint8)
+        img2[345:355, 282:332] = (25, 25, 235)    # overhead red HP bar
+        img2[368:484, 279:336] = (75, 75, 75)     # dark hero torso
+        img2[402:484, 279:336] = (235, 195, 30)   # bright cyan floor lighting covering lower 70% of legs
+        self.assertEqual(classify_ow2_box(img2, (279.0, 368.0, 336.0, 484.0), "ow2_enemy_red"), "enemy")
+
+        # 3. Red directional damage arc over blinding white hit flash -> hud_icon.
+        img3 = np.full((640, 640, 3), 60, dtype=np.uint8)
+        img3[210:320, 285:355] = (245, 248, 245)  # blinding white hit-flash corridor to center
+        img3[181:210, 312:330] = (144, 137, 237)  # translucent pink-red damage arc
+        r3 = filter_ally_and_viewmodel_with_reasons(
+            [[312.0, 181.0, 330.0, 210.0]], [0], img3, mode="ow2_enemy_red", confidences=[0.20]
+        )
+        self.assertEqual(r3.get(0), "hud_icon")
+
+        # 4. Mid-conf (0.39) flat-red wall spray/graffiti decal with weak head (0.26) and no overhead HP bar -> dropped.
+        img4 = np.full((640, 640, 3), 85, dtype=np.uint8)
+        img4[186:216, 220:247] = (30, 30, 220)    # flat red spray paint fill
+        r4 = filter_ally_and_viewmodel_with_reasons(
+            [[220.0, 186.0, 247.0, 216.0], [231.0, 186.0, 239.0, 194.0]],
+            [0, 1], img4, mode="ow2_enemy_red", confidences=[0.39, 0.26],
+        )
+        self.assertEqual(r4.get(0), "low_conf_unverified")
+
+        # 5. Live config disables blind NO-TARGET coasting.
+        root = pathlib.Path(__file__).resolve().parent.parent
+        import configparser
+        cp = configparser.ConfigParser()
+        cp.read(root / "config.ini", encoding="utf-8")
+        self.assertEqual(cp.getfloat("Aim", "aim_coast_ms"), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
