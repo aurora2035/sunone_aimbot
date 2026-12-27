@@ -2397,6 +2397,100 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
         self.assertNotIn(5, reasons)
         self.assertEqual(reasons.get(6), "hud_icon")
 
+    def test_ow2_bottom_nameplate_payload_diamond_and_red_gun_fragments(self):
+        from logic.team_filter import classify_ow2_box, filter_ally_and_viewmodel_with_reasons
+
+        img = np.full((416, 416, 3), 24, dtype=np.uint8)
+
+        # 1. Portrait / isolated head near lower window above bright cyan bottom-of-window name (no overhead enemy bar),
+        #    even with red shoulder background behind top-left.
+        img[150:220, 290:326] = (40, 42, 130)  # dim painted red background
+        img[322:346, 316:402] = (245, 210, 40)  # bright cyan hex border / below nameplate
+        img[384:408, 305:408] = (248, 215, 35)  # bottom window cyan character name text
+
+        # 2. Standalone '护送' 28x28 square low-conf box beneath tall solid pink-red P diamond (no white HP bar).
+        img[108:152, 92:128] = (80, 52, 248)    # solid pink-red diamond (>= 12 tall rows)
+
+        # 3. Real ally overlapped by pink-red Escort diamond on left, but with central cyan name & white HP bar.
+        img[106:142, 174:210] = (80, 52, 248)   # overlapping pink-red P diamond
+        img[142:150, 185:248] = (242, 242, 242) # white OW2 teammate HP bar
+        img[154:166, 185:255] = (245, 210, 40)  # cyan ally name right inside/above top edge
+
+        # 4. Confirmed ally + protruding low-conf headless red-weapon box overlapping ~55% of ally right torso.
+        img[196:204, 24:84] = (245, 210, 40)    # cyan nameplate for ally #4
+        img[244:251, 88:114] = (32, 28, 232)    # red gun shoulder trim above box 4 so Step 2 misreads it as "enemy"
+        img[255:345, 68:116] = (32, 28, 232)    # bright red minigun weapon on right side of ally
+
+        boxes = [
+            [316.0, 204.0, 408.0, 314.0],  # 0: Portrait head (cls=1) with bottom cyan name
+            [96.0, 166.0, 124.0, 194.0],   # 1: '护送' square UI badge under solid red diamond
+            [176.0, 152.0, 266.0, 308.0],  # 2: Ally overlapped by ◇ P + white HP + cyan nameplate
+            [18.0, 212.0, 90.0, 352.0],    # 3: Ally body torso
+            [56.0, 252.0, 122.0, 350.0],   # 4: Protruding low-conf headless red weapon fragment (55% overlap)
+        ]
+        classes = [1, 0, 0, 0, 0]
+        confs = [0.52, 0.21, 0.34, 0.68, 0.30]
+
+        self.assertEqual(classify_ow2_box(img, boxes[2], "ow2_enemy_red"), "ally")
+        reasons = filter_ally_and_viewmodel_with_reasons(
+            boxes, classes, img, mode="ow2_enemy_red", filter_viewmodel=False, confidences=confs, now=2.0
+        )
+        self.assertEqual(reasons.get(0), "ally_head")
+        self.assertEqual(reasons.get(1), "hud_icon")
+        self.assertEqual(reasons.get(2), "ally")
+        self.assertEqual(reasons.get(3), "ally")
+        self.assertEqual(reasons.get(4), "ally_fragment")
+
+    def test_aim_controller_deduplicates_lag_bumps_and_resists_teleport_scale_blowup(self):
+        p = AimParameters(
+            mode="angular",
+            yaw_deg_per_count=0.0066,
+            sensitivity=15.0,
+            horizontal_fov_deg=103.0,
+            monitor_width=2560,
+            monitor_height=1440,
+            capture_width=416,
+            capture_height=416,
+            smoothing=0.65,
+            max_counts_per_frame=112.0,
+            input_lag_ms=8.0,
+            meas_noise_px=1.2,
+            prediction_frames=2.0,
+            lock_strength=0.90,
+        )
+        ctrl = AimController(p)
+        # 1. Stationary UI target after a flick: stale uncommitted move must not ratchet est_lag_s to ceiling.
+        ctrl.process(280.0, 208.0, 1, timestamp=1.000, sent_time=1.005, active=True, aim_part="head")
+        for f in range(1, 15):
+            ctrl.process(280.0, 208.0, 1, timestamp=1.000 + f * 0.010, sent_time=1.005 + f * 0.010, active=True, aim_part="head")
+        self.assertLessEqual(ctrl.est_lag_s, 0.044)
+        self.assertLess(ctrl.est_lag_s, 0.025)
+
+        # 2. Realistic 32ms hardware loop lag with jitter + sudden leap settles calmly without gain blowup.
+        ctrl2 = AimController(p)
+        cam_hist = [(0.0, 0.0)]
+        cam_true = 0.0
+        rng = np.random.default_rng(11)
+        errs = []
+        for i in range(120):
+            tc = i * 0.010
+            ts = tc + 0.005
+            vis = 0.0
+            for th, cx in cam_hist:
+                if tc >= th:
+                    vis = cx
+            wx = 6.0 if i < 60 else 12.0
+            ex = wx - vis
+            ox, _ = ctrl2.angle_to_pixel_offset(ex, 0.0)
+            out = ctrl2.process(208.0 + ox + float(rng.normal(0.0, 1.1)), 208.0, 2, timestamp=tc, sent_time=ts, active=True, aim_part="head")
+            cam_true += out.move_x / ctrl2._counts_per_deg_x
+            cam_hist.append((ts + 0.027, cam_true))
+            if i >= 85:
+                errs.append(abs(wx - cam_true))
+        self.assertLess(ctrl2.eff_gain_scale, 1.25)
+        self.assertLessEqual(ctrl2.est_lag_s, 0.044)
+        self.assertLess(float(np.mean(errs)), 0.35)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -293,6 +293,7 @@ class AimController:
         self._undershoot_streak: int = 0
         self._overshoot_streak: int = 0
         self._last_overcross_at: Optional[float] = None
+        self._last_lag_bump_t_sent: Optional[float] = None
         self._under_exp_x: float = 0.0
         self._under_obs_x: float = 0.0
         self._under_frames_x: int = 0
@@ -721,9 +722,9 @@ class AimController:
                 retired_dx = 0.0
                 retired_dy = 0.0
                 retired_count = 0
-                # Retire stale in-flight moves older than 75ms so they never lock aim indefinitely.
+                # Retire stale in-flight moves older than 52ms so closed-loop lag tails (~28-44ms) never lock aim.
                 for m in self._moves:
-                    if not m.committed and (cap_time - m.t_sent) >= 0.075:
+                    if not m.committed and (cap_time - m.t_sent) >= 0.052:
                         m.committed = True
                         cam_dx += m.dx_deg
                         cam_dy += m.dy_deg
@@ -748,9 +749,9 @@ class AimController:
                         tot_dy = sum(m.dy_deg for m in uncommitted_pre)
 
                         cross_thresh = max(0.32, 3.0 * sigma_ang)
-                        # Require larger self-commanded motion once gain has scaled up so tiny
-                        # outputs under player hand motion or target strafing cannot self-amplify.
-                        ref_floor = max(1.0 if self.eff_gain_scale >= 1.8 else 0.55, 4.0 * sigma_ang)
+                        # Keep ref_floor <= 0.68 deg so max_counts-clamped (e.g. ~0.79 deg) calibration
+                        # steps still detect mismatch, while small box jitter is ignored.
+                        ref_floor = max(1.0 if self.eff_gain_scale >= 1.35 else 0.68, 4.2 * sigma_ang)
                         ratio_meas = None
                         crossed_zero = False
                         for prev_a, cur_a, obs_d, def_d, tot_d, vel_ax in (
@@ -772,12 +773,16 @@ class AimController:
                             if (prev_a * cur_a < 0.0) and abs(cur_a) > cross_thresh:
                                 if self.eff_gain_scale >= 1.8 and abs(tot_d) < ref_floor:
                                     continue
+                                # Ignore single-frame target leaps / box teleports way larger than possible self motion.
+                                if abs(obs_d) > max(4.5, abs(tot_d) * 2.8 + 1.5):
+                                    continue
                                 if obs_eff > ref * 1.25 + max(0.32, 1.8 * sigma_ang):
                                     ratio_meas = obs_eff / ref
                                     crossed_zero = True
                                     break
                             if (
                                 abs(tot_d) >= ref_floor
+                                and abs(obs_d) <= max(4.5, abs(tot_d) * 2.8 + 1.5)
                                 and obs_eff > abs(tot_d) * 1.45 + max(0.55, 3.5 * sigma_ang)
                             ):
                                 denom = max(abs(def_d), abs(tot_d) * 0.70, ref_floor)
@@ -793,13 +798,16 @@ class AimController:
                             )
                             if crossed_zero:
                                 self._last_overcross_at = cap_time
-                            if recent_cross or self._overshoot_streak >= 2:
+                            need_o_streak = 2 if self.eff_gain_scale >= 1.35 else 3
+                            if recent_cross or self._overshoot_streak >= need_o_streak:
                                 overshot = True
-                                k_cap = 2.0 if self.eff_gain_scale >= 1.8 else 3.2
+                                k_cap = 2.0 if self.eff_gain_scale >= 1.35 else 1.75
                                 k_clamped = _clamp(ratio_meas, 1.15, k_cap)
                                 old_scale = self.eff_gain_scale
-                                if crossed_zero:
-                                    blend = (0.55 + 0.45 * k_clamped) if old_scale >= 1.8 else (0.45 + 0.55 * k_clamped)
+                                if old_scale < 1.35:
+                                    blend = (0.55 + 0.45 * k_clamped) if crossed_zero else (0.65 + 0.35 * k_clamped)
+                                elif crossed_zero:
+                                    blend = 0.55 + 0.45 * k_clamped
                                 else:
                                     blend = 0.65 + 0.35 * k_clamped
                                 new_scale = _clamp(old_scale * blend, 0.25, 6.0)
@@ -817,6 +825,7 @@ class AimController:
                                 self.vel_y_deg_s *= 0.2
                                 self._undershoot_streak = 0
                                 self._overshoot_streak = 0
+                                self._last_overcross_at = None
                                 self._starve_frames = 0
                                 self._under_exp_x = 0.0
                                 self._under_obs_x = 0.0
@@ -835,7 +844,7 @@ class AimController:
                                 and math.hypot(self.vel_x_deg_s, self.vel_y_deg_s) < 28.0
                             ):
                                 high_lag_regime = self.est_lag_s >= 0.036
-                                min_rdy = 0.65 if high_lag_regime else 0.85
+                                min_rdy = 0.42 if (high_lag_regime or self.eff_gain_scale >= 1.45) else 0.72
                                 max_under_r = 0.72 if high_lag_regime else 0.64
                                 need_u_streak = 3
                                 down_mult = 0.82 if high_lag_regime else 0.85
@@ -911,9 +920,30 @@ class AimController:
                     ):
                         snap_uncertain = True
                         if best_k == 0:
-                            lb = cap_time - uncommitted_pre[0].t_sent + 0.001
-                            if lb > self.est_lag_s:
-                                self.est_lag_s = min(0.055, 0.52 * self.est_lag_s + 0.48 * lb)
+                            head_ts = uncommitted_pre[0].t_sent
+                            def_step_mag = math.hypot(def_dx, def_dy)
+                            already_moving = (
+                                self.eff_gain_scale > 1.25
+                                and self._prev_angle_x is not None
+                                and self._prev_angle_y is not None
+                                and (
+                                    (obs_dx * def_dx > 0.0 and abs(obs_dx) >= max(0.18, 2.0 * sigma_x))
+                                    or (obs_dy * def_dy > 0.0 and abs(obs_dy) >= max(0.18, 2.0 * sigma_y))
+                                )
+                            )
+                            if (
+                                (not already_moving)
+                                and default_k > 0
+                                and def_step_mag >= 0.35
+                                and (
+                                    self._last_lag_bump_t_sent is None
+                                    or abs(head_ts - self._last_lag_bump_t_sent) > 1e-6
+                                )
+                            ):
+                                lb = cap_time - head_ts + 0.001
+                                if lb > self.est_lag_s:
+                                    self.est_lag_s = min(0.044, 0.72 * self.est_lag_s + 0.28 * lb)
+                                    self._last_lag_bump_t_sent = head_ts
                         elif best_k == max_commit_k and max_commit_k > 0:
                             ub = max(lag_floor_s, cap_time - uncommitted_pre[max_commit_k - 1].t_sent - 0.0005)
                             if ub < self.est_lag_s:
@@ -924,11 +954,39 @@ class AimController:
                                 (cap_time - uncommitted_pre[best_k - 1].t_sent)
                                 + (cap_time - uncommitted_pre[best_k].t_sent)
                             )
-                            cand_lag = _clamp(0.65 * self.est_lag_s + 0.35 * mid, lag_floor_s, 0.055)
+                            cand_lag = _clamp(0.65 * self.est_lag_s + 0.35 * mid, lag_floor_s, 0.044)
                             self.est_lag_s = max(lag_floor_s, max(self.est_lag_s * 0.85, cand_lag))
                         commit_count = best_k
                     else:
                         commit_count = default_k
+                        # Calm settled tracking or early move landing: slowly bleed transient inflated lag
+                        # back toward physical loop lag (~28-34ms) without disturbing low-lag tests.
+                        if (
+                            (not part_changed)
+                            and (not overshot)
+                            and (not undershot_rescaled)
+                            and self.est_lag_s > max(0.026, base_lag_s + 0.006)
+                        ):
+                            relax_floor = max(lag_floor_s, base_lag_s + 0.006, 0.026)
+                            if (
+                                default_k == 0
+                                and max_commit_k > 0
+                                and best_k >= max_commit_k
+                                and math.hypot(tot_dx, tot_dy) >= 0.35
+                                and (errs[0] - errs[best_k]) > max(0.18, 1.8 * sigma_ang)
+                            ):
+                                ub_calm = max(relax_floor, cap_time - uncommitted_pre[best_k - 1].t_sent)
+                                if ub_calm < self.est_lag_s:
+                                    self.est_lag_s = max(relax_floor, 0.82 * self.est_lag_s + 0.18 * ub_calm)
+                            elif (
+                                default_k > 0
+                                and self.est_lag_s > max(0.032, base_lag_s + 0.008)
+                                and abs(angle_x) <= 0.85
+                                and abs(angle_y) <= 0.85
+                                and math.hypot(def_dx, def_dy) >= 0.12
+                                and errs[def_idx] <= errs[0] + 0.02
+                            ):
+                                self.est_lag_s = max(max(0.030, base_lag_s + 0.008), self.est_lag_s * 0.992)
 
                     for m in uncommitted_pre[:commit_count]:
                         m.committed = True
@@ -979,7 +1037,7 @@ class AimController:
                         (self._under_exp_x, self._under_obs_x, self._under_frames_x),
                         (self._under_exp_y, self._under_obs_y, self._under_frames_y),
                     ):
-                        if n_frames >= 3 and acc_exp >= 1.40 and acc_obs >= obs_floor:
+                        if ((n_frames >= 3 and acc_exp >= 1.40) or (n_frames >= 2 and acc_exp >= 2.40)) and acc_obs >= obs_floor:
                             r = acc_obs / acc_exp
                             if r < 0.45 and self.eff_gain_scale >= 1.50:
                                 ratio_cand = r if ratio_cand is None else min(ratio_cand, r)
@@ -988,6 +1046,16 @@ class AimController:
                                 ratio_cand = r if ratio_cand is None else min(ratio_cand, r)
                             elif (not high_lag_cum) and n_frames >= 4 and acc_exp >= 2.10 and r < 0.68:
                                 ratio_cand = r if ratio_cand is None else min(ratio_cand, r)
+                        elif (
+                            self.eff_gain_scale >= 1.80
+                            and n_frames >= 4
+                            and acc_exp >= 0.28
+                            and acc_obs >= 0.06
+                        ):
+                            r = acc_obs / acc_exp
+                            if 0.0 < r < 0.52:
+                                ratio_cand = r if ratio_cand is None else min(ratio_cand, r)
+                                fast_ratio = True
                     if ratio_cand is not None:
                         old_scale = self.eff_gain_scale
                         min_fac = 0.55 if (high_lag_cum or fast_ratio) else 0.78
@@ -1030,7 +1098,7 @@ class AimController:
 
                     # Sliding-window starvation deadlock breaker: only engage when trapped in
                     # elevated lag + high eff_gain_scale so calibrated combat scale at ~10ms lag stays steady.
-                    if not undershot_rescaled and self.est_lag_s >= 0.042 and self.eff_gain_scale >= 2.2:
+                    if not undershot_rescaled and self.est_lag_s >= 0.036 and self.eff_gain_scale >= 2.2:
                         cur_err_m = math.hypot(angle_x, angle_y)
                         starve_floor = max(0.85, 4.0 * sigma_ang)
                         if cur_err_m < starve_floor:

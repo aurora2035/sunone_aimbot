@@ -242,6 +242,108 @@ def _is_cs2_ally_overhead(image_bgr: np.ndarray, box_xyxy: Sequence[float]) -> b
     return False
 
 
+def _has_ow2_center_ally_plate(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str) -> bool:
+    """Detect central cyan ally name/chevron + white HP bar even when a side UI diamond (e.g. Escort P) floats nearby."""
+    img_h, img_w = image_bgr.shape[:2]
+    x1, y1, x2, y2 = (float(v) for v in box_xyxy)
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    cx = 0.5 * (x1 + x2)
+
+    cx1 = max(0, int(round(cx - max(20.0, 0.44 * bw))))
+    cx2 = min(img_w, int(round(cx + max(20.0, 0.44 * bw))))
+    cy1 = max(0, int(round(y1 - min(78.0, max(44.0, 0.65 * bh)))))
+    cy2 = min(img_h, int(round(min(y2, y1 + min(34.0, 0.25 * bh)))))
+    if cx2 - cx1 < 12 or cy2 - cy1 < 10:
+        return False
+
+    c_sl = image_bgr[cy1:cy2, cx1:cx2]
+    _e_cent, a_cent = _count_enemy_ally_pixels(c_sl, mode)
+    c_area = int(c_sl.shape[0] * c_sl.shape[1])
+    if c_area <= 0 or a_cent < 24:
+        return False
+    a_ratio = a_cent / float(c_area)
+    if a_ratio > 0.50:
+        return False
+
+    # Require crisp white OW2 ally HP bar blocks OR overwhelmingly pure central cyan name text
+    # without strong crimson body side outlines (protecting real enemies crossed by blue beams).
+    b = c_sl[..., 0].astype(np.int16, copy=False)
+    g = c_sl[..., 1].astype(np.int16, copy=False)
+    r = c_sl[..., 2].astype(np.int16, copy=False)
+    maxc = np.maximum(np.maximum(b, g), r)
+    minc = np.minimum(np.minimum(b, g), r)
+    white_px = int(np.count_nonzero((minc >= 205) & ((maxc - minc) <= 28)))
+
+    e_side = 0
+    sy1 = max(0, int(round(y1 + 0.16 * bh)))
+    sy2 = min(img_h, int(round(y2 - 0.16 * bh)))
+    if sy2 > sy1 and bw >= 12.0:
+        pad = max(3, min(11, int(round(0.14 * bw))))
+        for sx1, sx2 in (
+            (max(0, int(round(x1))), min(img_w, int(round(x1 + pad)))),
+            (max(0, int(round(x2 - pad))), min(img_w, int(round(x2)))),
+        ):
+            if sx2 > sx1:
+                side_sl = image_bgr[sy1:sy2, sx1:sx2]
+                es, _ = _count_enemy_ally_pixels(side_sl, mode)
+                if mode in {"ow2_enemy_red", "generic_ally"}:
+                    es = _suppress_painted_wall_red(side_sl, es)
+                e_side += es
+
+    if white_px >= 65 and a_cent >= 28 and e_side <= max(180, a_cent // 2):
+        return True
+    if a_cent >= 220 and e_side <= max(45, a_cent // 4):
+        return True
+    return False
+
+
+def _below_box_ally_name_check(
+    image_bgr: np.ndarray,
+    box_xyxy: Sequence[float],
+    mode: str,
+    *,
+    is_head: bool = False,
+) -> bool:
+    """Detect cyan teammate names below hero portraits / targets at the bottom of the capture window."""
+    img_h, img_w = image_bgr.shape[:2]
+    x1, y1, x2, y2 = (float(v) for v in box_xyxy)
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    cx = 0.5 * (x1 + x2)
+
+    zones: list[tuple[int, int, int, int]] = []
+    # 1. Directly below the box (matches portrait cards & clipped teammates above nameplates)
+    bx1 = max(0, int(round(cx - max(36.0, 0.90 * bw))))
+    bx2 = min(img_w, int(round(cx + max(36.0, 0.90 * bw))))
+    by1 = max(0, int(round(y2 - 2.0)))
+    by2 = min(img_h, int(round(y2 + max(56.0, 0.85 * bh if is_head else 0.65 * bh))))
+    zones.append((bx1, by1, bx2, by2))
+
+    # 2. Capture-window bottom strip below lower-half portraits/targets (e.g. hero gallery / bottom HUD names)
+    if y2 >= img_h * 0.42:
+        wx1 = max(0, int(round(cx - max(52.0, 0.95 * bw))))
+        wx2 = min(img_w, int(round(cx + max(52.0, 0.95 * bw))))
+        wy1 = max(int(round(y2 - 2.0)), img_h - max(48, int(round(img_h * 0.13))))
+        wy2 = img_h
+        zones.append((wx1, wy1, wx2, wy2))
+
+    for zx1, zy1, zx2, zy2 in zones:
+        if zx2 - zx1 < 12 or zy2 - zy1 < 8:
+            continue
+        sl = image_bgr[zy1:zy2, zx1:zx2]
+        area = int(sl.shape[0] * sl.shape[1])
+        if area <= 0:
+            continue
+        e_b, a_b = _count_enemy_ally_pixels(sl, mode)
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            e_b = _suppress_painted_wall_red(sl, e_b)
+        ratio = a_b / float(area)
+        if a_b >= 22 and ratio <= 0.56 and e_b <= max(8, a_b // 5):
+            return True
+    return False
+
+
 def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str) -> str:
     """Return ``'enemy'``, ``'ally'``, or ``'unknown'`` for an OW2 player box."""
     img_h, img_w = image_bgr.shape[:2]
@@ -322,6 +424,10 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
     min_oh_ally = 4 if bh < 65.0 else 6
     min_oh_enemy = 4 if bh < 65.0 else 5
 
+    # Strong central ally nameplate + white HP bar beats corner-floating Escort P / HUD icons.
+    if bh >= 32.0 and _has_ow2_center_ally_plate(image_bgr, box_xyxy, mode):
+        return "ally"
+
     # Suppress false positive cyan sky filling almost the entire overhead ROI with zero edge outline.
     if oh_src_area > 0 and (a_oh / float(oh_src_area)) > 0.72 and a_edge < 4:
         a_oh = 0
@@ -362,6 +468,8 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
 
     if enemy_total >= max(6, int(ally_total * 1.45)):
         return "enemy"
+    if e_oh <= 4 and e_edge <= 18 and _below_box_ally_name_check(image_bgr, box_xyxy, mode, is_head=False):
+        return "ally"
     if ally_total >= max(8 if bh < 65.0 else 10, int(enemy_total * 1.85)):
         return "ally"
     return "unknown"
@@ -375,10 +483,11 @@ def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float
     hh = max(1.0, hy2 - hy1)
     hcx = 0.5 * (hx1 + hx2)
 
-    ix1 = max(0, int(round(hx1 - max(8.0, 1.1 * hw))))
-    ix2 = min(img_w, int(round(hx2 + max(8.0, 1.1 * hw))))
-    oh_y1 = max(0, int(round(hy1 - max(14.0, 2.6 * hh))))
-    oh_y2 = min(img_h, int(round(hy1 + max(3.0, 0.25 * hh))))
+    pad_x = min(32.0, max(8.0, 0.9 * hw))
+    ix1 = max(0, int(round(hx1 - pad_x)))
+    ix2 = min(img_w, int(round(hx2 + pad_x)))
+    oh_y1 = max(0, int(round(hy1 - min(52.0, max(14.0, 2.2 * hh)))))
+    oh_y2 = min(img_h, int(round(hy1 + min(12.0, max(3.0, 0.25 * hh)))))
 
     e_oh = 0
     a_oh = 0
@@ -391,10 +500,10 @@ def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float
             e_oh = _suppress_painted_wall_red(oh_slice, e_oh)
 
     # Extended wide nameplate scan for wallhack/crouched/small isolated heads whose blue nameplate floats higher.
-    hi_y1 = max(0, int(round(hy1 - max(48.0, 6.8 * hh))))
+    hi_y1 = max(0, int(round(hy1 - min(82.0, max(48.0, 6.8 * hh)))))
     hi_y2 = min(img_h, int(round(hy1 + 2.0)))
-    hi_x1 = max(0, int(round(hcx - max(24.0, 2.6 * hw))))
-    hi_x2 = min(img_w, int(round(hcx + max(24.0, 2.6 * hw))))
+    hi_x1 = max(0, int(round(hcx - min(76.0, max(24.0, 2.4 * hw)))))
+    hi_x2 = min(img_w, int(round(hcx + min(76.0, max(24.0, 2.4 * hw)))))
     e_hi = 0
     a_hi = 0
     hi_area = 0
@@ -422,6 +531,8 @@ def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float
 
     if a_hi >= 16 and (hi_area <= 0 or (a_hi / float(hi_area)) <= 0.58) and e_hi <= max(4, a_hi // 8) and e_halo <= 6:
         return "ally"
+    if (e_oh <= 6 or (a_oh >= 16 and e_oh <= a_oh // 2)) and _below_box_ally_name_check(image_bgr, head_xyxy, mode, is_head=True):
+        return "ally"
 
     if e_oh >= 4 and e_oh >= max(4, int(a_oh * 1.5)):
         return "enemy"
@@ -433,6 +544,8 @@ def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float
 
     if enemy_total >= max(5, int(ally_total * 1.45)):
         return "enemy"
+    if e_oh <= 4 and e_halo <= 14 and _below_box_ally_name_check(image_bgr, head_xyxy, mode, is_head=True):
+        return "ally"
     if ally_total >= max(7, int(enemy_total * 1.85)):
         return "ally"
     return "unknown"
@@ -787,6 +900,64 @@ def _is_ow2_revive_soul_badge(
     return total_px > 0 and (white_px / float(total_px)) >= 0.14
 
 
+def _is_ow2_payload_hud_icon(
+    image_bgr: np.ndarray,
+    box_xyxy: Sequence[float],
+    mode: str,
+) -> bool:
+    """Detect standalone low-conf OW2 payload/objective text boxes (e.g. '护送') beneath a solid red P diamond."""
+    img_h, img_w = image_bgr.shape[:2]
+    x1, y1, x2, y2 = (float(v) for v in box_xyxy)
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    cx = 0.5 * (x1 + x2)
+    aspect = bw / bh
+    if bw < 16.0 or bh < 16.0 or bw > 48.0 or bh > 48.0 or aspect < 0.68 or aspect > 1.45:
+        return False
+
+    ax1 = max(0, int(round(cx - max(20.0, bw))))
+    ax2 = min(img_w, int(round(cx + max(20.0, bw))))
+    ay1 = max(0, int(round(y1 - 62.0)))
+    ay2 = min(img_h, int(round(y1 + 2.0)))
+    if ax2 - ax1 < 12 or ay2 - ay1 < 14:
+        return False
+
+    above = image_bgr[ay1:ay2, ax1:ax2]
+    e_above, a_above = _count_enemy_ally_pixels(above, mode)
+    if e_above < 180 or a_above > 30:
+        return False
+
+    # Require a tall solid diamond blob (>= 12 rows of dense red) rather than a thin 4-8px enemy HP bar,
+    # and no white ally HP bar inside the band.
+    b = above[..., 0].astype(np.int16, copy=False)
+    g = above[..., 1].astype(np.int16, copy=False)
+    r = above[..., 2].astype(np.int16, copy=False)
+    maxc = np.maximum(np.maximum(b, g), r)
+    minc = np.minimum(np.minimum(b, g), r)
+    white_px = int(np.count_nonzero((minc >= 210) & ((maxc - minc) <= 24)))
+    if white_px > 24:
+        return False
+
+    red_dense = (r >= 150) & (r - b >= 40) & (r - g >= 40)
+    row_counts = np.count_nonzero(red_dense, axis=1)
+    tall_rows = int(np.count_nonzero(row_counts >= 6))
+    if tall_rows < 12:
+        return False
+
+    # Ensure there is no real red-outlined body extending downward beneath the icon.
+    by1 = min(img_h, int(round(y2 + 3.0)))
+    by2 = min(img_h, int(round(y2 + max(24.0, bh * 1.4))))
+    if by2 - by1 >= 8:
+        below = image_bgr[by1:by2, max(0, int(round(x1 - 4))):min(img_w, int(round(x2 + 4)))]
+        e_below, _ = _count_enemy_ally_pixels(below, mode)
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            e_below = _suppress_painted_wall_red(below, e_below)
+        if e_below > 14:
+            return False
+
+    return True
+
+
 def filter_ally_and_viewmodel_with_reasons(
     boxes_xyxy: Sequence[Sequence[float]],
     classes: Sequence[int],
@@ -880,12 +1051,15 @@ def filter_ally_and_viewmodel_with_reasons(
             continue
 
         if (
-            status == "unknown"
-            and has_image
+            has_image
             and mode.startswith("ow2_")
             and not owned_heads[pi]
         ):
-            if b_conf < 0.29 and _is_ow2_revive_soul_badge(image_bgr, b, mode):
+            if status == "unknown" and b_conf < 0.29 and _is_ow2_revive_soul_badge(image_bgr, b, mode):
+                body_status[pi] = "hud_icon"
+                reasons[pi] = "hud_icon"
+                continue
+            if b_conf < 0.34 and _is_ow2_payload_hud_icon(image_bgr, b, mode):
                 body_status[pi] = "hud_icon"
                 reasons[pi] = "hud_icon"
                 continue
@@ -906,7 +1080,22 @@ def filter_ally_and_viewmodel_with_reasons(
     #    attached to a confirmed ally box, and recover 1-frame icon dropouts via AllyMemory.
     ally_bodies_for_occ = list(confirmed_ally_bodies)
     for pi in player_indices:
-        if pi in reasons or body_status.get(pi) != "unknown":
+        if pi in reasons:
+            continue
+        p_st = body_status.get(pi)
+        b_conf_p = 1.0
+        if confidences is not None and pi < len(confidences):
+            try:
+                b_conf_p = float(confidences[pi])
+            except (TypeError, ValueError):
+                b_conf_p = 1.0
+        allow_lowconf_red_frag = (
+            p_st == "enemy"
+            and mode.startswith("ow2_")
+            and not owned_heads[pi]
+            and b_conf_p < 0.38
+        )
+        if p_st != "unknown" and not allow_lowconf_red_frag:
             continue
         b = boxes_xyxy[pi]
         b_area = max(1e-6, _box_area(b))
@@ -914,11 +1103,55 @@ def filter_ally_and_viewmodel_with_reasons(
         bh = max(1.0, float(b[3]) - float(b[1]))
         is_frag = False
         for ab in confirmed_ally_bodies:
-            if (_box_inter_area(b, ab) / b_area) >= 0.62:
+            ab_area = max(1e-6, _box_area(ab))
+            inter_ab = _box_inter_area(b, ab)
+            if allow_lowconf_red_frag:
+                # Preserve Step 7 ally_occluded for tiny enemy bodies buried completely inside an ally torso.
+                if ab_area >= b_area * 1.8 and (inter_ab / b_area) >= 0.78:
+                    continue
+                ab_w = max(1.0, float(ab[2]) - float(ab[0]))
+                ab_h = max(1.0, float(ab[3]) - float(ab[1]))
+                iy = max(0.0, min(float(b[3]), float(ab[3])) - max(float(b[1]), float(ab[1])))
+                y_cov = iy / max(1.0, min(bh, ab_h))
+                h_gap = max(0.0, max(float(b[0]), float(ab[0])) - min(float(b[2]), float(ab[2])))
+                overlaps_ally = (inter_ab / b_area) >= 0.32 and b_area <= ab_area * 1.15
+                attached_side = (
+                    b_area <= ab_area * 1.15
+                    and bw <= ab_w * 0.90
+                    and y_cov >= 0.50
+                    and h_gap <= max(10.0, ab_w * 0.22)
+                    and float(b[1]) >= float(ab[1]) - max(12.0, 0.14 * ab_h)
+                )
+                if overlaps_ally or attached_side:
+                    # Verify b does not own an independent clear red enemy overhead bar outside ab.
+                    has_clear_enemy_oh = False
+                    if has_image:
+                        ox1 = max(0, int(round(float(b[0]) - 2)))
+                        ox2 = min(img_w, int(round(float(b[2]) + 2)))
+                        oy1 = max(0, int(round(float(b[1]) - max(14.0, 0.26 * bh))))
+                        oy2 = min(img_h, int(round(float(b[1]) + 2.0)))
+                        if ox2 > ox1 and oy2 > oy1 and float(b[1]) < float(ab[1]) + 4.0:
+                            oh_b = image_bgr[oy1:oy2, ox1:ox2].copy()
+                            # Mask out overlap with ab's red gear/trim before testing clear enemy HP bar
+                            mx1 = max(ox1, int(round(float(ab[0]) - 4))) - ox1
+                            mx2 = min(ox2, int(round(float(ab[2]) + 4))) - ox1
+                            my1 = max(oy1, int(round(float(ab[1]) - 4))) - oy1
+                            my2 = min(oy2, int(round(float(ab[3]) + 4))) - oy1
+                            if mx2 > mx1 and my2 > my1:
+                                oh_b[my1:my2, mx1:mx2] = 0
+                            e_clr, a_clr = _count_enemy_ally_pixels(oh_b, mode)
+                            if mode in {"ow2_enemy_red", "generic_ally"}:
+                                e_clr = _suppress_painted_wall_red(oh_b, e_clr)
+                            if e_clr >= 6 and e_clr > a_clr * 2:
+                                has_clear_enemy_oh = True
+                    if not has_clear_enemy_oh:
+                        is_frag = True
+                        break
+                continue
+            if (inter_ab / b_area) >= 0.62:
                 is_frag = True
                 break
             if not owned_heads[pi]:
-                ab_area = max(1e-6, _box_area(ab))
                 ab_w = max(1.0, float(ab[2]) - float(ab[0]))
                 ab_h = max(1.0, float(ab[3]) - float(ab[1]))
                 if b_area <= ab_area * 1.15 and bw <= ab_w * 1.10:
@@ -932,7 +1165,7 @@ def filter_ally_and_viewmodel_with_reasons(
             reasons[pi] = "ally_fragment"
             body_status[pi] = "ally"
             continue
-        if memory is not None and mode != "off" and memory.matches(b, ts, is_head_candidate=False):
+        if p_st == "unknown" and memory is not None and mode != "off" and memory.matches(b, ts, is_head_candidate=False):
             reasons[pi] = "ally_memory"
             body_status[pi] = "ally"
             ally_bodies_for_occ.append(b)
