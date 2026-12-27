@@ -171,7 +171,13 @@ class SimpleTracker:
                     max_side = max(d_ti, float(boxes[di, 2] - boxes[di, 0]), float(boxes[di, 3] - boxes[di, 1]))
                     g_ov = float(dist[di, ti]) / max(max_side, 1e-6)
                     if has_direct_overlap and g_ov <= self.center_gate:
-                        score = max(ov, ov_min * 0.65) + (1.0 - min(g_ov, 1.0)) * 0.25
+                        # A tiny corner box (ratio < 0.35, low IoU) inside a much larger bystander must
+                        # not outrank the true near-same-size entity shifting slightly aside.
+                        size_sim = min(ratio, 1.0 / max(ratio, 1e-6))
+                        if ov < 0.25 and size_sim < 0.35:
+                            score = 0.015 + ov * 0.10 + size_sim * 0.04
+                        else:
+                            score = max(ov, ov_min * 0.65) * (0.55 + 0.45 * size_sim) + (1.0 - min(g_ov, 1.0)) * 0.25
                         pairs.append((score, di, ti))
                         continue
                     if g <= self.center_gate and 0.45 <= ratio <= 2.2:

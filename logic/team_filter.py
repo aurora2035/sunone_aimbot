@@ -268,25 +268,36 @@ def _yellow_wallhack_ally_check(image_bgr: np.ndarray, box_xyxy: Sequence[float]
     g = tor[..., 1].astype(np.int16, copy=False)
     r = tor[..., 2].astype(np.int16, copy=False)
     yellow_mask = (maxc >= 165.0) & (diff >= 55.0) & (hue >= 32.0) & (hue <= 74.0) & (r >= b + 45) & (g >= b + 40)
-    yellow_px = int(np.count_nonzero(yellow_mask))
+    lime_mask = (maxc >= 185.0) & (diff >= 68.0) & (hue > 74.0) & (hue <= 116.0) & (g >= b + 65) & (g >= r + 10)
+    lime_px = int(np.count_nonzero(lime_mask))
+    yellow_px = int(np.count_nonzero(yellow_mask)) + lime_px
     if yellow_px < max(36, int(tor_area * 0.14)):
         return False
 
     # Require zero enemy crimson outline on outer perimeter rim (prevents matching yellow skins in combat).
     e_rim = 0
+    e_sides = 0
     rim_x = max(2, min(8, int(round(0.10 * bw))))
     rim_y = max(2, min(8, int(round(0.08 * bh))))
     bx1, bx2 = max(0, int(round(x1 - 2))), min(img_w, int(round(x2 + 2)))
     by1, by2 = max(0, int(round(y1 - 2))), min(img_h, int(round(y2 + 2)))
     if bx2 - bx1 > 6 and by2 - by1 > 6:
+        top_sl = image_bgr[by1:min(by2, by1 + rim_y), bx1:bx2]
+        er_top, _ = _count_enemy_ally_pixels(top_sl, mode)
+        e_rim += _suppress_painted_wall_red(top_sl, er_top)
+        side_y1 = max(by1, int(round(y1 + 0.18 * bh)))
         for sl in (
-            image_bgr[by1:min(by2, by1 + rim_y), bx1:bx2],
-            image_bgr[by1:by2, bx1:min(bx2, bx1 + rim_x)],
-            image_bgr[by1:by2, max(bx1, bx2 - rim_x):bx2],
+            image_bgr[side_y1:by2, bx1:min(bx2, bx1 + rim_x)],
+            image_bgr[side_y1:by2, max(bx1, bx2 - rim_x):bx2],
         ):
             er, _ = _count_enemy_ally_pixels(sl, mode)
-            e_rim += _suppress_painted_wall_red(sl, er)
-    if e_rim > 14:
+            er_s = _suppress_painted_wall_red(sl, er)
+            e_rim += er_s
+            e_sides += er_s
+    # Only chartreuse/lime wallhack allies (hue > 74, impossible for warm yellow fire blasts) may
+    # override a top-overlapping objective circle ring when torso flanks have no crimson outline.
+    lime_solid_glow = (lime_px >= max(100, int(tor_area * 0.35))) and (e_sides <= 12)
+    if (e_rim > 14) and not lime_solid_glow:
         return False
 
     oh_x1 = max(0, int(round(cx - max(14.0, 0.45 * bw))))
@@ -299,7 +310,7 @@ def _yellow_wallhack_ally_check(image_bgr: np.ndarray, box_xyxy: Sequence[float]
         eo_oh, ao_oh = _count_enemy_ally_pixels(oh_sl, mode)
         if mode in {"ow2_enemy_red", "generic_ally"}:
             eo_oh = _suppress_painted_wall_red(oh_sl, eo_oh)
-        if eo_oh >= 6 and eo_oh >= max(6, ao_oh * 2):
+        if eo_oh >= 6 and eo_oh >= max(6, ao_oh * 2) and not lime_solid_glow:
             return False
         h_o, mc_o, df_o = _bgr_to_hsv_masks(oh_sl)
         bo = oh_sl[..., 0].astype(np.int16, copy=False)
@@ -307,7 +318,7 @@ def _yellow_wallhack_ally_check(image_bgr: np.ndarray, box_xyxy: Sequence[float]
         ro = oh_sl[..., 2].astype(np.int16, copy=False)
         oh_yel = int(np.count_nonzero((mc_o >= 145.0) & (df_o >= 50.0) & (h_o >= 18.0) & (h_o <= 66.0) & (ro >= bo + 42) & (go >= bo + 18)))
 
-    return oh_yel >= 8 or yellow_px >= max(100, int(tor_area * 0.26))
+    return oh_yel >= 8 or yellow_px >= max(100, int(tor_area * 0.26)) or lime_solid_glow
 
 
 def _has_verified_ow2_enemy_cue(image_bgr: np.ndarray, xyxy: Sequence[float], mode: str, *, is_head: bool) -> bool:
@@ -317,6 +328,12 @@ def _has_verified_ow2_enemy_cue(image_bgr: np.ndarray, xyxy: Sequence[float], mo
     bw = max(1.0, x2 - x1)
     bh = max(1.0, y2 - y1)
     cx = 0.5 * (x1 + x2)
+
+    if (
+        (bw > 135.0 or bh > 195.0)
+        and not is_head
+    ):
+        return False
 
     reach = min(42.0, max(16.0, 2.2 * bh)) if is_head else min(44.0, max(16.0, 0.70 * bh))
     hw_scan = max(14.0, 1.4 * bw) if is_head else max(16.0, 0.75 * bw)
@@ -332,9 +349,10 @@ def _has_verified_ow2_enemy_cue(image_bgr: np.ndarray, xyxy: Sequence[float], mo
         if mode in {"ow2_enemy_red", "generic_ally"}:
             e_bar = _suppress_painted_wall_red(sl, e_bar)
     # Vertical/diagonal crisp high-purity OW2 crimson check helper (distinguishes red HP bars/outlines
-    # from warm desert sand/wood on Route-66-style maps).
+    # from warm desert sand/wood on Route-66-style maps and orange torch flames).
     oh_y1 = max(0, int(round(y1 - reach)))
     oh_y2 = min(img_h, int(round(y1 + max(4.0, 0.12 * bh))))
+    ora_oh = 0
     if ox2 > ox1 and oh_y2 > oh_y1:
         sl_c = image_bgr[oh_y1:oh_y2, ox1:ox2]
         hc, mcc, dfc = _bgr_to_hsv_masks(sl_c)
@@ -348,13 +366,22 @@ def _has_verified_ow2_enemy_cue(image_bgr: np.ndarray, xyxy: Sequence[float], mo
                 & (rc - np.maximum(gc, bc) >= 52)
             )
         )
+        ora_oh = int(
+            np.count_nonzero(
+                (hc >= 12.0)
+                & (hc <= 40.0)
+                & (dfc >= 40.0)
+                & (rc > gc)
+                & (gc > bc)
+            )
+        )
     else:
         crisp_oh = 0
 
-    # 1. Overhead enemy HP bar / red nameplate confirmation (must not be ally-dominated).
-    if a_bar <= max(10, e_bar) and crisp_oh >= (12 if is_head else 16):
+    # 1. Overhead enemy HP bar / red nameplate confirmation (must not be ally-dominated or orange fire).
+    if a_bar <= max(10, e_bar) and crisp_oh >= (12 if is_head else 16) and (crisp_oh >= 24 or ora_oh < max(120, crisp_oh * 15)):
         return True
-    if e_bar >= 4 and e_bar >= max(4, a_bar * 2) and crisp_oh >= 8:
+    if e_bar >= 4 and e_bar >= max(4, a_bar * 2) and crisp_oh >= 8 and (crisp_oh >= 22 or ora_oh < max(120, crisp_oh * 12)):
         return True
 
     # Reject giant headless low-conf boxes lacking any crisp overhead enemy HP bar/nameplate
@@ -394,6 +421,30 @@ def _has_verified_ow2_enemy_cue(image_bgr: np.ndarray, xyxy: Sequence[float], mo
         area = max(1, int(roi.shape[0] * roi.shape[1]))
 
         if mode == "ow2_enemy_red":
+            if not is_head:
+                green_wh = int(
+                    np.count_nonzero(
+                        (h_in >= 72.0)
+                        & (h_in <= 138.0)
+                        & (g_i >= 185)
+                        & (g_i >= b_i + 60)
+                        & (df_in >= 65.0)
+                    )
+                )
+                if green_wh >= max(28, int(area * 0.14)) and crisp_oh < 12:
+                    return False
+                rh_r, rw_r = roi.shape[:2]
+                if rh_r >= 16 and rw_r >= 12:
+                    mid_x = max(1, rw_r // 2)
+                    split_y = max(1, (rh_r * 45) // 100)
+                    left_c = int(np.count_nonzero(crisp_mask[:, :mid_x]))
+                    right_c = int(np.count_nonzero(crisp_mask[:, mid_x:]))
+                    upper_c = int(np.count_nonzero(crisp_mask[:split_y, :]))
+                    lower_c = int(np.count_nonzero(crisp_mask[split_y:, :]))
+                    if (upper_c < 4 or left_c < 4 or right_c < 4) and crisp_oh < 10:
+                        return False
+                    if (orange_in >= 60 or ora_oh >= 120) and lower_c < max(10, upper_c // 5) and crisp_oh < 22:
+                        return False
             px = max(2, min(8, int(bw * 0.22)))
             py = max(2, min(8, int(bh * 0.18)))
             rim = np.zeros(roi.shape[:2], dtype=bool)
@@ -483,6 +534,7 @@ def _below_box_ally_name_check(
     mode: str,
     *,
     is_head: bool = False,
+    min_ally_px: int = 22,
 ) -> bool:
     """Detect cyan teammate names below hero portraits / targets at the bottom of the capture window."""
     img_h, img_w = image_bgr.shape[:2]
@@ -492,11 +544,13 @@ def _below_box_ally_name_check(
     cx = 0.5 * (x1 + x2)
 
     zones: list[tuple[int, int, int, int]] = []
-    # 1. Directly below the box (matches portrait cards & clipped teammates above nameplates)
+    # 1a. Immediate tight strip directly beneath portrait/box (avoids warm floor pixels further down).
     bx1 = max(0, int(round(cx - max(36.0, 0.90 * bw))))
     bx2 = min(img_w, int(round(cx + max(36.0, 0.90 * bw))))
     by1 = max(0, int(round(y2 - 2.0)))
-    by2 = min(img_h, int(round(y2 + max(56.0, 0.85 * bh if is_head else 0.65 * bh))))
+    zones.append((bx1, by1, bx2, min(img_h, int(round(y2 + max(48.0, 0.52 * bh))))))
+    # 1b. Extended strip directly below portrait/box closing any gap to bottom-of-window Zone 2.
+    by2 = min(img_h, int(round(y2 + max(72.0, 1.15 * bh if is_head else 0.80 * bh))))
     zones.append((bx1, by1, bx2, by2))
 
     # 2. Capture-window bottom strip below lower-half portraits/targets (e.g. hero gallery / bottom HUD names)
@@ -507,6 +561,16 @@ def _below_box_ally_name_check(
         wy2 = img_h
         zones.append((wx1, wy1, wx2, wy2))
 
+    # 3. Bottom-docked 2D hero-select cards spanning all the way to the bottom edge (y2 >= img_h - 8),
+    #    where teammate names (blue/cyan text) sit inside the lower ~28% of the card itself.
+    if (not is_head) and y2 >= img_h - 8.0 and bh >= img_h * 0.40:
+        ix1 = max(0, int(round(x1 + 0.06 * bw)))
+        ix2 = min(img_w, int(round(x2 - 0.06 * bw)))
+        iy1 = max(0, int(round(y2 - max(60.0, 0.28 * bh))))
+        iy2 = img_h
+        zones.append((ix1, iy1, ix2, iy2))
+
+    req_a = max(22, int(min_ally_px))
     for zx1, zy1, zx2, zy2 in zones:
         if zx2 - zx1 < 12 or zy2 - zy1 < 8:
             continue
@@ -518,9 +582,38 @@ def _below_box_ally_name_check(
         if mode in {"ow2_enemy_red", "generic_ally"}:
             e_b = _suppress_painted_wall_red(sl, e_b)
         ratio = a_b / float(area)
-        if a_b >= 22 and ratio <= 0.56 and e_b <= max(8, a_b // 5):
+        if a_b >= req_a and ratio <= 0.56 and e_b <= max(10, a_b // 5):
             return True
     return False
+
+
+def _is_ow2_ally_select_portrait_head(
+    image_bgr: np.ndarray,
+    head_xyxy: Sequence[float],
+    mode: str,
+    min_edge: int = 25,
+) -> bool:
+    """Detect OW2 hero-select teammate portrait heads wrapped by a symmetric cyan hexagon frame."""
+    img_h, img_w = image_bgr.shape[:2]
+    hx1, hy1, hx2, hy2 = (float(v) for v in head_xyxy)
+    bw = max(1.0, hx2 - hx1)
+    bh = max(1.0, hy2 - hy1)
+    if bw < 48.0 or bh < 52.0:
+        return False
+
+    sy1 = max(0, int(round(hy1 + 0.22 * bh)))
+    sy2 = min(img_h, int(round(hy2 + 6.0)))
+    lx1, lx2 = max(0, int(round(hx1 - 8.0))), min(img_w, int(round(hx1 + 14.0)))
+    rx1, rx2 = max(0, int(round(hx2 - 14.0))), min(img_w, int(round(hx2 + 8.0)))
+    if sy2 - sy1 < 12 or lx2 - lx1 < 6 or rx2 - rx1 < 6:
+        return False
+    _, a_left = _count_enemy_ally_pixels(image_bgr[sy1:sy2, lx1:lx2], mode)
+    _, a_right = _count_enemy_ally_pixels(image_bgr[sy1:sy2, rx1:rx2], mode)
+    req_edge = max(25, int(min_edge))
+    if a_left < req_edge or a_right < req_edge:
+        return False
+
+    return _below_box_ally_name_check(image_bgr, head_xyxy, mode, is_head=True, min_ally_px=65)
 
 
 def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str) -> str:
@@ -625,14 +718,26 @@ def classify_ow2_box(image_bgr: np.ndarray, box_xyxy: Sequence[float], mode: str
             ):
                 return "ally"
 
-    # 3b. Critical/healing behind-wall teammate glowing bright yellow + orange chevron / pink '+' icon.
-    if bh >= 16.0 and e_oh <= 4 and _yellow_wallhack_ally_check(image_bgr, box_xyxy, mode):
+    # 3b. Critical/healing/group behind-wall teammate glowing bright yellow or lime-chartreuse.
+    if bh >= 16.0 and _yellow_wallhack_ally_check(image_bgr, box_xyxy, mode):
         return "ally"
 
     # Strong non-sky overhead teammate nameplate/chevron overrides red-costume trims
     # unless crisp overhead enemy HP pixels AND strong enemy red outline indicate a real enemy
     # crossing a blue weapon beam/barrier.
     if a_oh >= 16 and e_oh <= max(8, a_oh // 6) and e_edge <= max(45, a_oh * 2):
+        return "ally"
+
+    # Bottom-docked 2D hero-select / HUD teammate portrait card with cyan name printed at bottom edge:
+    # check before red scarf/lipstick perimeter rules so warm cosmetics do not trigger an enemy match.
+    if (
+        bh >= img_h * 0.40
+        and y2 >= img_h - 8.0
+        and (
+            (e_oh <= 12 and _below_box_ally_name_check(image_bgr, box_xyxy, mode, is_head=False))
+            or _below_box_ally_name_check(image_bgr, box_xyxy, mode, is_head=False, min_ally_px=120)
+        )
+    ):
         return "ally"
 
     if e_oh >= min_oh_enemy and (
@@ -715,6 +820,12 @@ def _classify_ow2_isolated_head(image_bgr: np.ndarray, head_xyxy: Sequence[float
     if a_hi >= 16 and (hi_area <= 0 or (a_hi / float(hi_area)) <= 0.58) and e_hi <= max(4, a_hi // 8) and e_halo <= 6:
         return "ally"
     if (e_oh <= 6 or (a_oh >= 16 and e_oh <= a_oh // 2)) and _below_box_ally_name_check(image_bgr, head_xyxy, mode, is_head=True):
+        return "ally"
+    if e_oh <= 64 and _is_ow2_ally_select_portrait_head(image_bgr, head_xyxy, mode, min_edge=25):
+        return "ally"
+    if hw >= 48.0 and hh >= 52.0 and _is_ow2_ally_select_portrait_head(image_bgr, head_xyxy, mode, min_edge=55):
+        # Even if a foreground hero character overlaps the top edge (e_oh > 64), a symmetric
+        # bright cyan hexagon frame + cyan teammate name underneath identifies a 2D hero portrait.
         return "ally"
 
     if e_oh >= 4 and e_oh >= max(4, int(a_oh * 1.5)):
@@ -891,7 +1002,10 @@ def _head_to_body_fit(head_xyxy: Sequence[float], body_xyxy: Sequence[float]) ->
     bx1, by1, bx2, by2 = (float(v) for v in body_xyxy)
     bw = max(1e-6, bx2 - bx1)
     bh = max(1e-6, by2 - by1)
+    hw = max(1e-6, hx2 - hx1)
     hh = max(1e-6, hy2 - hy1)
+    if hw > max(bw * 1.45, 28.0) or hh > max(bh * 1.20, 28.0):
+        return -1.0
     hcx = 0.5 * (hx1 + hx2)
     hcy = 0.5 * (hy1 + hy2)
     bcx = 0.5 * (bx1 + bx2)
@@ -1349,7 +1463,7 @@ def filter_ally_and_viewmodel_with_reasons(
                     b_area <= ab_area * 1.15
                     and bw <= ab_w * 0.90
                     and y_cov >= 0.50
-                    and h_gap <= max(10.0, ab_w * 0.22)
+                    and h_gap <= min(26.0, max(10.0, ab_w * 0.22))
                     and float(b[1]) >= float(ab[1]) - max(12.0, 0.14 * ab_h)
                 )
                 if overlaps_ally or attached_side:
@@ -1388,7 +1502,7 @@ def filter_ally_and_viewmodel_with_reasons(
                     iy = max(0.0, min(float(b[3]), float(ab[3])) - max(float(b[1]), float(ab[1])))
                     y_cov = iy / max(1.0, min(bh, ab_h))
                     h_gap = max(0.0, max(float(b[0]), float(ab[0])) - min(float(b[2]), float(ab[2])))
-                    if y_cov >= 0.45 and h_gap <= max(10.0, ab_w * 0.28):
+                    if y_cov >= 0.45 and h_gap <= min(28.0, max(10.0, ab_w * 0.28)):
                         is_frag = True
                         break
         if is_frag:
@@ -1412,21 +1526,34 @@ def filter_ally_and_viewmodel_with_reasons(
             if hi in reasons or hi in head_owner:
                 continue
             hb = boxes_xyxy[hi]
+            h_conf = 1.0
+            if confidences is not None and hi < len(confidences):
+                try:
+                    h_conf = float(confidences[hi])
+                except (TypeError, ValueError):
+                    h_conf = 1.0
+            bw_h = max(1.0, float(hb[2]) - float(hb[0]))
+            bh_h = max(1.0, float(hb[3]) - float(hb[1]))
             status = classify_isolated_head(image_bgr, hb, mode)
             if status == "ally":
                 reasons[hi] = "ally_head"
                 if memory is not None:
                     memory.record_confirmed(hb, ts, is_head_only=True)
+            elif (
+                mode.startswith("ow2_")
+                and confidences is not None
+                and max(bw_h, bh_h) >= max(115.0, img_w * 0.22)
+                and h_conf < 0.65
+            ):
+                # Standalone giant closeup head/hand without any body box at low-to-mid conf
+                # is a 2D/hero-select portrait icon, never a mid-fight gameplay head.
+                reasons[hi] = "hud_icon"
             elif status == "enemy":
                 if memory is not None:
                     memory.evict_matching(hb, ts)
             elif memory is not None and memory.matches(hb, ts, is_head_candidate=True):
                 reasons[hi] = "ally_memory_head"
             elif mode.startswith("ow2_") and confidences is not None and hi < len(confidences):
-                try:
-                    h_conf = float(confidences[hi])
-                except (TypeError, ValueError):
-                    h_conf = 1.0
                 if h_conf < 0.56:
                     # Standalone OW2 head without any body box or enemy outline
                     # is typically a 2D hero portrait icon or static statue/spray decal.
@@ -1466,8 +1593,8 @@ def filter_ally_and_viewmodel_with_reasons(
                         reasons.setdefault(hi, "ally_occluded")
                     break
 
-    # 8. Distant low-confidence (< 0.21) visual verification: keep tiny/occluded distant targets
-    #    that show real enemy red nameplate / HP bar / crisp outline cues; drop corpses and props.
+    # 8. Headless (< 0.38) and head-backed (< 0.24) OW2 visual verification: keep tiny/occluded targets
+    #    that show crisp enemy red nameplate / HP bar / full-silhouette outline; drop props, shadows, and decals.
     if has_image and mode.startswith("ow2_") and confidences is not None:
         head_verified_cache: dict[int, bool] = {}
 
@@ -1492,14 +1619,15 @@ def filter_ally_and_viewmodel_with_reasons(
                 c_val = float(confidences[i])
             except (TypeError, ValueError):
                 continue
-            if c_val >= 0.24:
-                continue
             cls_i = int(classes[i])
             if cls_i == player_class:
                 has_kept_head = any(
                     (hi not in reasons) and _is_verified_head(hi)
                     for hi in owned_heads.get(i, ())
                 )
+                conf_gate = 0.24 if has_kept_head else 0.38
+                if c_val >= conf_gate:
+                    continue
                 verified = (
                     has_kept_head
                     or _has_verified_ow2_enemy_cue(image_bgr, boxes_xyxy[i], mode, is_head=False)
@@ -1509,6 +1637,8 @@ def filter_ally_and_viewmodel_with_reasons(
                     for hi in owned_heads.get(i, ()):
                         reasons.setdefault(hi, "low_conf_unverified")
             elif cls_i == head_class:
+                if c_val >= 0.24:
+                    continue
                 owner = head_owner.get(i, -1)
                 if owner >= 0 and owner not in reasons:
                     try:

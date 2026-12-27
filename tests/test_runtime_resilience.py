@@ -2693,6 +2693,102 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
             run_mod.perform_detection = orig_pd
             cfg.aim_distant_zoom, cfg.AI_conf = orig
 
+    def test_sticky_hold_fine_no_reversal_and_prop_portrait_filters(self):
+        from logic.tracking import SimpleTracker
+        from logic.team_filter import filter_ally_and_viewmodel_with_reasons
+
+        # (a) SimpleTracker corner sliver must not hijack primary entity TID onto bystander.
+        tr = SimpleTracker()
+        b0 = np.array([[255.0, 290.0, 316.0, 375.0]], dtype=np.float32)  # ~5185 px^2
+        tids0 = tr.update(b0, [0], [0.65], 1.00)
+        main_tid = tids0[0]
+        self.assertIsNotNone(main_tid)
+        b1 = np.array([
+            [211.0, 288.0, 257.0, 373.0],  # shifted real body
+            [270.0, 292.0, 300.0, 322.0],  # small 900px^2 corner sliver
+        ], dtype=np.float32)
+        tids1 = tr.update(b1, [0, 0], [0.60, 0.25], 1.016)
+        self.assertEqual(tids1[0], main_tid)
+        self.assertNotEqual(tids1[1], main_tid)
+
+        # (b) Split-body TID swap under strict_lock preserves head anchor height via canonical_id.
+        sel = TargetSelector(SelectorConfig(
+            center_x=320.0, center_y=320.0, capture_width=640, capture_height=640,
+            lock_strength=0.90, hold_release_ms=480.0, lost_grace_ms=120.0,
+            switch_delay_ms=180.0, switch_max_radius=0.30, head_hold_ms=140.0,
+        ))
+        f1 = [
+            Candidate(0, 320.0, 355.0, 50.0, 130.0, 0, 0.65, track_id=113, xyxy=(295.0, 290.0, 345.0, 420.0)),
+            Candidate(1, 320.0, 304.0, 16.0, 20.0, 1, 0.55, track_id=201, xyxy=(312.0, 294.0, 328.0, 314.0)),
+        ]
+        p1 = sel.select(f1, now=2.00, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(p1)
+        self.assertEqual(p1.aim_part, "head")
+        head_y1 = p1.y
+        f2 = [
+            Candidate(0, 321.0, 357.0, 50.0, 130.0, 0, 0.58, track_id=124, xyxy=(296.0, 292.0, 346.0, 422.0)),
+        ]
+        p2 = sel.select(f2, now=2.02, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(p2)
+        self.assertLess(abs(p2.y - head_y1), 16.0)
+
+        # (c) AimController fine-zone guard prevents negative/reverse counts when settling onto target +6px right.
+        ctrl = AimController(AimParameters(
+            mode="angular", yaw_deg_per_count=0.0066, sensitivity=15.0,
+            horizontal_fov_deg=103.0, monitor_width=2560, monitor_height=1440,
+            capture_width=640, capture_height=640, smoothing=0.65,
+            max_counts_per_frame=55.0, input_lag_ms=8.0, meas_noise_px=1.2,
+            lock_strength=0.90,
+        ))
+        ts = 10.0
+        for step in range(8):
+            out = ctrl.process(326.0, 320.0, 1, timestamp=ts, sent_time=ts + 0.003, active=True, aim_part="head")
+            self.assertGreaterEqual(out.move_x, 0)
+            ts += 0.008
+
+        # (d) Bottom-docked 2D hero-select card + cyan name + red scarf above filtered as ally/ally_head;
+        # (e) Wall torch with orange flame, wall shadow below red bus, neon-lime wallhack ally & giant closeup head suppressed,
+        #     while a real distant crimson-outlined & crimson-bar enemy survives.
+        img = np.full((640, 640, 3), 26, dtype=np.uint8)
+        # d1: Bottom-docked portrait [0..280, 243..640] with Kiriko red collar overhead and bright cyan name below
+        img[205:244, 0:280] = (30, 24, 228)     # red scarf/collar above card
+        img[565:605, 30:230] = (242, 212, 42)   # cyan player name inside bottom card strip
+        # e1: Wall torch [400..424, 215..266] with roaring orange flame halo + small 12px crimson core (no HP bar)
+        img[185:224, 392:432] = (24, 145, 245)  # roaring orange flame
+        img[216:220, 410:413] = (20, 30, 220)   # 12px flame core (matches seg006_f0291)
+        # e2: Static grey wall shadow [500..550, 80..170] touching red truck only on bottom edge [145..170]
+        img[80:145, 500:550] = (95, 95, 98)
+        img[145:175, 480:580] = (30, 28, 220)
+        # e3: Neon-lime behind-wall teammate [280..320, 260..330] overlapped by red point marker at top
+        img[244:262, 284:316] = (32, 26, 232)
+        img[265:324, 285:315] = (28, 245, 130)  # chartreuse/lime silhouette
+        # e4: Real distant crimson-outlined + red-bar enemy [340..366, 280..330]
+        img[266:272, 342:364] = (25, 25, 240)
+        img[280:330, 340:343] = (25, 25, 240)
+        img[280:330, 363:366] = (25, 25, 240)
+
+        boxes = [
+            [0.0, 243.0, 280.0, 640.0],    # 0: bottom-docked 2D select card
+            [80.0, 248.0, 181.0, 385.0],   # 1: owned head inside card
+            [400.0, 215.0, 424.0, 266.0],  # 2: wall torch (conf=0.21)
+            [500.0, 80.0, 550.0, 170.0],   # 3: wall shadow touching red truck at bottom (conf=0.36)
+            [280.0, 260.0, 320.0, 330.0],  # 4: neon-lime wallhack teammate (conf=0.14)
+            [340.0, 280.0, 366.0, 330.0],  # 5: real enemy (conf=0.28) -> MUST STAY
+            [440.0, 10.0, 635.0, 210.0],   # 6: giant standalone hero-select closeup head (conf=0.26)
+        ]
+        classes = [0, 1, 0, 0, 0, 0, 1]
+        confs = [0.61, 0.47, 0.21, 0.36, 0.14, 0.28, 0.26]
+        reasons = filter_ally_and_viewmodel_with_reasons(
+            boxes, classes, img, mode="ow2_enemy_red", confidences=confs, now=5.0
+        )
+        self.assertEqual(reasons.get(0), "ally")
+        self.assertEqual(reasons.get(1), "ally")
+        self.assertEqual(reasons.get(2), "low_conf_unverified")
+        self.assertEqual(reasons.get(3), "low_conf_unverified")
+        self.assertEqual(reasons.get(4), "ally")
+        self.assertNotIn(5, reasons)
+        self.assertEqual(reasons.get(6), "hud_icon")
+
 
 if __name__ == "__main__":
     unittest.main()

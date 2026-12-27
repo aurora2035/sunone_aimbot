@@ -1416,9 +1416,14 @@ class AimController:
 
         cmd_cnt_x = (pred_x * gain_x + vx_cmd * ff_dt) * eff_cpd_x
         cmd_cnt_y = (pred_y * gain_y + vy_cmd * ff_dt) * eff_cpd_y
+        fine_rev_floor = max(0.12, eff_dz_deg * 1.5)
         if abs(angle_x) > anti_rev_floor and angle_x * cmd_cnt_x < 0.0:
             cmd_cnt_x = 0.0
+        elif abs(angle_x) > fine_rev_floor and angle_x * cmd_cnt_x < 0.0 and abs(vx_cmd) < 22.0:
+            cmd_cnt_x = 0.0
         if abs(angle_y) > anti_rev_floor and angle_y * cmd_cnt_y < 0.0:
+            cmd_cnt_y = 0.0
+        elif abs(angle_y) > fine_rev_floor and angle_y * cmd_cnt_y < 0.0 and abs(vy_cmd) < 22.0:
             cmd_cnt_y = 0.0
 
         reaction_waiting = (

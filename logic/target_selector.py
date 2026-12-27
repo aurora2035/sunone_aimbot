@@ -964,12 +964,41 @@ class TargetSelector:
             if eff_bone != "upper_body" and heads:
                 attached_head = synthesize_head_from_body(heads, body, c.head_class)
 
+            if attached_head is None and eff_bone != "upper_body" and body.track_id is not None:
+                body_anc = self._head_anchors.get(body.track_id)
+                if (
+                    body_anc is None
+                    and strict_lock
+                    and self._hold_lock is not None
+                    and (
+                        (body.track_id in self._hold_lock.all_ids())
+                        or _same_entity_overlap(body.xyxy, self._hold_lock.anchor_xyxy)
+                    )
+                ):
+                    body_anc = self._head_anchors.get(self._hold_lock.canonical_id)
+            else:
+                body_anc = None
+
             if attached_head is not None:
                 used_heads.add(attached_head.index)
                 tid = body.track_id if body.track_id is not None else attached_head.track_id
                 hits = max(body.hits, attached_head.hits)
                 if body.track_id is not None and eff_head_hold_ms > 0.0 and body.w > 0.0 and body.h > 0.0:
+                    hold_canon = (
+                        self._hold_lock.canonical_id
+                        if (
+                            strict_lock
+                            and self._hold_lock is not None
+                            and (
+                                (body.track_id in self._hold_lock.all_ids())
+                                or _same_entity_overlap(body.xyxy, self._hold_lock.anchor_xyxy)
+                            )
+                        )
+                        else None
+                    )
                     prev = self._head_anchors.get(body.track_id)
+                    if prev is None and hold_canon is not None:
+                        prev = self._head_anchors.get(hold_canon)
                     bw_stab = min(body.w, prev.ref_bw * 1.15) if (prev is not None and prev.ref_bw > 0.0) else body.w
                     bh_stab = min(body.h, prev.ref_bh * 1.15) if (prev is not None and prev.ref_bh > 0.0) else body.h
                     rel_x = max(-0.35, min(0.35, (attached_head.x - body.x) / max(bw_stab, 1e-6)))
@@ -987,9 +1016,10 @@ class TargetSelector:
                     else:
                         ref_bw = body.w
                         ref_bh = body.h
-                    self._head_anchors[body.track_id] = _HeadAnchor(
-                        rel_x, rel_y, rel_w, rel_h, ref_bw, ref_bh, ts
-                    )
+                    new_anc = _HeadAnchor(rel_x, rel_y, rel_w, rel_h, ref_bw, ref_bh, ts)
+                    self._head_anchors[body.track_id] = new_anc
+                    if hold_canon is not None:
+                        self._head_anchors[hold_canon] = new_anc
 
                 aim_y = attached_head.y + head_y_offset * attached_head.h
                 cand_obj = Candidate(
@@ -1015,12 +1045,8 @@ class TargetSelector:
                 alias_map[id(cand_obj)] = als
                 body_box_map[id(cand_obj)] = body.xyxy
                 aim_candidates.append(cand_obj)
-            elif (
-                eff_bone != "upper_body"
-                and body.track_id is not None
-                and body.track_id in self._head_anchors
-            ):
-                anc = self._head_anchors[body.track_id]
+            elif body_anc is not None:
+                anc = body_anc
                 bw_stab = min(body.w, anc.ref_bw * 1.12) if anc.ref_bw > 0.0 else body.w
                 bh_stab = min(body.h, anc.ref_bh * 1.12) if anc.ref_bh > 0.0 else body.h
                 hx = body.x + anc.rel_x * bw_stab
