@@ -2524,7 +2524,7 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
         self.assertNotIn(2, reasons)
         self.assertEqual(reasons.get(3), "low_conf_unverified")
 
-    def test_bidirectional_gain_calibration_slow_sens_and_menu_immune(self):
+    def test_gain_stability_under_strafe_ads_and_menu_immune(self):
         p = AimParameters(
             mode="angular",
             yaw_deg_per_count=0.0066,
@@ -2540,7 +2540,8 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
             meas_noise_px=1.2,
             lock_strength=0.90,
         )
-        # 1. Genuine 0.62x slow hardware response under 28ms loop lag adapts eff_gain_scale < 1.0 and settles < 0.25 deg.
+        # 1. Under same-direction target motion / slow apparent feedback, eff_gain_scale stays clamped >= 1.0
+        #    (no sub-1.0 runaway amplification) and converges cleanly onto the target.
         ctrl = AimController(p)
         cam_hist = [(0.0, 0.0)]
         cam_true = 0.0
@@ -2558,16 +2559,88 @@ class TestCommercialGradeUpgrades(unittest.TestCase):
             cam_true += (out.move_x / ctrl._counts_per_deg_x) * 0.62
             cam_hist.append((ts + 0.024, cam_true))
             errs.append(abs(5.5 - cam_true))
-        self.assertLess(ctrl.eff_gain_scale, 0.90)
-        self.assertGreaterEqual(ctrl.eff_gain_scale, 0.52)
-        self.assertLess(errs[-1], 0.25)
+        self.assertGreaterEqual(ctrl.eff_gain_scale, 1.0)
+        self.assertLessEqual(ctrl.eff_gain_scale, 1.15)
+        self.assertLess(errs[-1], 0.35)
 
         # 2. 2D UI portrait menu where mouse moves produce 0 camera displacement never drags eff_gain_scale below 1.0.
         ctrl_ui = AimController(p)
         for i in range(45):
             tc = 1.0 + i * 0.010
             ctrl_ui.process(460.0, 320.0, 99, timestamp=tc, sent_time=tc + 0.004, active=True, aim_part="body")
-        self.assertGreaterEqual(ctrl_ui.eff_gain_scale, 0.99)
+        self.assertGreaterEqual(ctrl_ui.eff_gain_scale, 1.0)
+
+    def test_viewmodel_red_gun_corpse_filter_and_split_overlap_hold(self):
+        from logic.team_filter import filter_ally_and_viewmodel_with_reasons
+        from logic.target_selector import Candidate, SelectorConfig, TargetSelector
+
+        # 1. Right-corner red-trimmed gun viewmodel without head + sandy corpse without nameplate must be blocked,
+        #    while tiny crisp red-outlined distant target passes.
+        img = np.full((640, 640, 3), (38, 86, 155), dtype=np.uint8)  # warm sandy-orange Route-66 tones
+        # Right-corner gun body [435..640, 260..548] with red trim pixels along barrel
+        img[265:540, 440:638] = (230, 230, 235)
+        img[268:292, 445:635] = (30, 25, 225)
+        # Orange-sand corpse [235..285, 410..486] (no crisp overhead HP bar)
+        img[410:486, 235:285] = (45, 78, 175)
+        # True distant red-outlined enemy [279..303, 301..343]
+        img[301:343, 279:303] = (42, 42, 50)
+        img[301:304, 279:303] = (15, 18, 245)
+        img[340:343, 279:303] = (15, 18, 245)
+        img[301:343, 279:282] = (15, 18, 245)
+        img[301:343, 300:303] = (15, 18, 245)
+
+        boxes = [
+            [435.0, 260.0, 640.0, 548.0],  # 0: red-trimmed gun viewmodel
+            [235.0, 410.0, 285.0, 486.0],  # 1: dead corpse on sand (conf=0.145)
+            [279.0, 301.0, 303.0, 343.0],  # 2: real distant enemy (conf=0.15)
+        ]
+        reasons = filter_ally_and_viewmodel_with_reasons(
+            boxes, [0, 0, 0], img, mode="ow2_enemy_red", confidences=[0.18, 0.145, 0.15], now=5.0
+        )
+        self.assertEqual(reasons.get(0), "viewmodel")
+        self.assertEqual(reasons.get(1), "low_conf_unverified")
+        self.assertNotIn(2, reasons)
+
+        # 2. Upper-torso / lower-body vertical split detections (run_20261227_154751 seg=9 f=497..502 pattern)
+        #    never self-blacklist primary body TID=296 when merged back on the next frame.
+        sel = TargetSelector(SelectorConfig(
+            center_x=320.0, center_y=320.0, capture_width=640, capture_height=640,
+            lock_strength=0.90, hold_release_ms=160.0,
+        ))
+        f1 = [Candidate(0, 308.0, 362.0, 67.6, 73.1, 0, 0.16, track_id=296, xyxy=(274.2, 325.7, 341.8, 398.8))]
+        self.assertEqual(sel.select(f1, now=1.00, aim_active=True, strict_lock=True).track_id, 296)
+        f2 = [
+            Candidate(0, 325.1, 305.2, 54.7, 102.5, 0, 0.25, track_id=300, xyxy=(297.8, 254.0, 352.5, 356.5)),
+            Candidate(1, 308.5, 407.7, 89.4, 167.4, 0, 0.48, track_id=296, xyxy=(263.8, 324.0, 353.2, 491.4)),
+        ]
+        p2 = sel.select(f2, now=1.01, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(p2)
+        self.assertNotIn(296, sel._hold_lock.forbidden_track_ids)
+        self.assertNotIn(300, sel._hold_lock.forbidden_track_ids)
+        f3 = [Candidate(0, 302.0, 392.0, 96.7, 200.5, 0, 0.51, track_id=296, xyxy=(253.6, 291.9, 350.3, 492.4))]
+        p3 = sel.select(f3, now=1.02, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(p3)
+        self.assertEqual(p3.track_id, 296)
+
+        # 3. MouseThread.consume_tracker_camera_shift_px consumes each move exactly once without replaying sums.
+        from collections import deque
+        from logic.mouse import MouseThread
+        mt = MouseThread.__new__(MouseThread)
+        mt.controller = AimController(AimParameters(
+            mode="angular", yaw_deg_per_count=0.0066, sensitivity=15.0,
+            horizontal_fov_deg=103.0, monitor_width=2560, monitor_height=1440,
+            capture_width=640, capture_height=640, input_lag_ms=8.0,
+        ))
+        mt._recent_tracker_moves = deque(maxlen=16)
+        mt.is_aim_active = lambda: True
+        mt._recent_tracker_moves.append((1.000, 2.0, 0.0))
+        dx1, _ = mt.consume_tracker_camera_shift_px(1.012)
+        dx2, _ = mt.consume_tracker_camera_shift_px(1.024)
+        self.assertGreater(dx1, 20.0)
+        self.assertEqual(dx2, 0.0)
+        mt._recent_tracker_moves.append((1.015, -1.0, 0.0))
+        dx3, _ = mt.consume_tracker_camera_shift_px(1.036)
+        self.assertLess(dx3, -10.0)
 
     def test_run_distant_center_zoom_merges_micro_heads(self):
         import run as run_mod

@@ -296,6 +296,11 @@ def _yellow_wallhack_ally_check(image_bgr: np.ndarray, box_xyxy: Sequence[float]
     oh_yel = 0
     if oh_x2 > oh_x1 and oh_y2 > oh_y1:
         oh_sl = image_bgr[oh_y1:oh_y2, oh_x1:oh_x2]
+        eo_oh, ao_oh = _count_enemy_ally_pixels(oh_sl, mode)
+        if mode in {"ow2_enemy_red", "generic_ally"}:
+            eo_oh = _suppress_painted_wall_red(oh_sl, eo_oh)
+        if eo_oh >= 6 and eo_oh >= max(6, ao_oh * 2):
+            return False
         h_o, mc_o, df_o = _bgr_to_hsv_masks(oh_sl)
         bo = oh_sl[..., 0].astype(np.int16, copy=False)
         go = oh_sl[..., 1].astype(np.int16, copy=False)
@@ -326,11 +331,38 @@ def _has_verified_ow2_enemy_cue(image_bgr: np.ndarray, xyxy: Sequence[float], mo
         e_bar, a_bar = _count_enemy_ally_pixels(sl, mode)
         if mode in {"ow2_enemy_red", "generic_ally"}:
             e_bar = _suppress_painted_wall_red(sl, e_bar)
-    if a_bar > max(10, e_bar):
-        return False
-    if e_bar >= 4 and e_bar >= max(4, a_bar * 2):
+    # Vertical/diagonal crisp high-purity OW2 crimson check helper (distinguishes red HP bars/outlines
+    # from warm desert sand/wood on Route-66-style maps).
+    oh_y1 = max(0, int(round(y1 - reach)))
+    oh_y2 = min(img_h, int(round(y1 + max(4.0, 0.12 * bh))))
+    if ox2 > ox1 and oh_y2 > oh_y1:
+        sl_c = image_bgr[oh_y1:oh_y2, ox1:ox2]
+        hc, mcc, dfc = _bgr_to_hsv_masks(sl_c)
+        bc = sl_c[..., 0].astype(np.int16, copy=False)
+        gc = sl_c[..., 1].astype(np.int16, copy=False)
+        rc = sl_c[..., 2].astype(np.int16, copy=False)
+        crisp_oh = int(
+            np.count_nonzero(
+                ((hc <= 12.0) | (hc >= 334.0))
+                & (rc >= 150)
+                & (rc - np.maximum(gc, bc) >= 52)
+            )
+        )
+    else:
+        crisp_oh = 0
+
+    # 1. Overhead enemy HP bar / red nameplate confirmation (must not be ally-dominated).
+    if a_bar <= max(10, e_bar) and crisp_oh >= (12 if is_head else 16):
+        return True
+    if e_bar >= 4 and e_bar >= max(4, a_bar * 2) and crisp_oh >= 8:
         return True
 
+    # Reject giant headless low-conf boxes lacking any crisp overhead enemy HP bar/nameplate
+    # (prevents walls, large spray decals, and nearby red-skin weapons from bypassing conf gate).
+    if (not is_head) and (bw > 95.0 or bh > 115.0):
+        return False
+
+    # 2. High-purity enemy crimson outline verification (suppresses dead bodies lying on red/orange sand).
     bx1, bx2 = max(0, int(round(x1 - 2))), min(img_w, int(round(x2 + 2)))
     by1, by2 = max(0, int(round(y1 - 2))), min(img_h, int(round(y2 + 2)))
     if bx2 > bx1 and by2 > by1:
@@ -338,7 +370,48 @@ def _has_verified_ow2_enemy_cue(image_bgr: np.ndarray, xyxy: Sequence[float], mo
         e_in, a_in = _count_enemy_ally_pixels(roi, mode)
         if mode in {"ow2_enemy_red", "generic_ally"}:
             e_in = _suppress_painted_wall_red(roi, e_in)
-        if e_in >= 6 and e_in >= max(6, a_in * 2):
+        if a_in > max(12, e_in):
+            return False
+        h_in, mc_in, df_in = _bgr_to_hsv_masks(roi)
+        b_i = roi[..., 0].astype(np.int16, copy=False)
+        g_i = roi[..., 1].astype(np.int16, copy=False)
+        r_i = roi[..., 2].astype(np.int16, copy=False)
+        crisp_mask = (
+            ((h_in <= 12.0) | (h_in >= 334.0))
+            & (r_i >= 145)
+            & (df_in >= 0.42 * np.maximum(mc_in, 1.0))
+            & (r_i - np.maximum(g_i, b_i) >= 55)
+        )
+        orange_mask = (
+            (h_in >= 14.0)
+            & (h_in <= 38.0)
+            & (df_in >= 45.0)
+            & (r_i > g_i)
+            & (g_i > b_i)
+        )
+        crisp_in = int(np.count_nonzero(crisp_mask))
+        orange_in = int(np.count_nonzero(orange_mask))
+        area = max(1, int(roi.shape[0] * roi.shape[1]))
+
+        if mode == "ow2_enemy_red":
+            px = max(2, min(8, int(bw * 0.22)))
+            py = max(2, min(8, int(bh * 0.18)))
+            rim = np.zeros(roi.shape[:2], dtype=bool)
+            rim[:py, :] = True
+            rim[-py:, :] = True
+            rim[:, :px] = True
+            rim[:, -px:] = True
+            rim_crisp = int(np.count_nonzero(rim & crisp_mask))
+            min_in = 14 if is_head else 30
+            min_rim = 8 if is_head else 24
+            if (
+                crisp_in >= min_in
+                and rim_crisp >= min_rim
+                and (crisp_in / float(area)) >= 0.045
+                and (crisp_in >= max(14, int(orange_in * 0.40)))
+            ):
+                return True
+        elif e_in >= 6 and e_in >= max(6, a_in * 2):
             return True
     return False
 
@@ -359,9 +432,14 @@ def _has_ow2_center_ally_plate(image_bgr: np.ndarray, box_xyxy: Sequence[float],
         return False
 
     c_sl = image_bgr[cy1:cy2, cx1:cx2]
-    _e_cent, a_cent = _count_enemy_ally_pixels(c_sl, mode)
+    e_cent, a_cent = _count_enemy_ally_pixels(c_sl, mode)
+    if mode in {"ow2_enemy_red", "generic_ally"}:
+        e_cent = _suppress_painted_wall_red(c_sl, e_cent)
     c_area = int(c_sl.shape[0] * c_sl.shape[1])
     if c_area <= 0 or a_cent < 24:
+        return False
+    # True enemy nameplate above white Zarya bubble / translucent VFX dominates small cyan smudges.
+    if e_cent >= max(80, a_cent * 3) and a_cent < 120:
         return False
     a_ratio = a_cent / float(c_area)
     if a_ratio > 0.50:
@@ -713,7 +791,7 @@ def is_likely_viewmodel(
     img_h: int,
     conf: float = 1.0,
 ) -> bool:
-    """Detect bottom-corner first-person weapon/arm boxes lacking a head."""
+    """Detect first-person weapon/arm boxes and giant headless low-conf decals."""
     if has_attached_head or img_w <= 0 or img_h <= 0:
         return False
     x1, y1, x2, y2 = (float(v) for v in box_xyxy)
@@ -721,6 +799,31 @@ def is_likely_viewmodel(
     bh = max(0.0, y2 - y1)
     cx = 0.5 * (x1 + x2)
     cy = 0.5 * (y1 + y2)
+
+    # First-person right-hand gun / arm / glove sweeping across the lower-right capture frame
+    # (in 640x640 crops, upper barrel & hand often terminate at y2=400..560 above img_h).
+    right_arm_gun = (
+        x2 >= img_w - 6.0
+        and y2 >= img_h * 0.58
+        and cx >= img_w * 0.68
+        and bw >= img_w * 0.11
+        and bh >= img_h * 0.24
+    )
+    left_arm_gun = (
+        x1 <= 6.0
+        and y2 >= img_h * 0.65
+        and cx <= img_w * 0.32
+        and bw >= img_w * 0.12
+        and bh >= img_h * 0.24
+    )
+    # Huge headless low-confidence region (wall spray decals + nearby HUD/weapon overlap).
+    giant_headless_decal = (
+        conf < 0.34
+        and max(bw, bh) >= img_h * 0.38
+        and min(bw, bh) >= img_w * 0.22
+    )
+    if right_arm_gun or left_arm_gun or giant_headless_decal:
+        return True
 
     touches_bottom = y2 >= img_h - 3.0
     if not touches_bottom:
@@ -1138,12 +1241,34 @@ def filter_ally_and_viewmodel_with_reasons(
         if (
             filter_viewmodel
             and has_image
-            and status != "enemy"
-            and is_likely_viewmodel(b, bool(owned_heads[pi]), img_w, img_h, conf=b_conf)
+            and (not owned_heads[pi])
+            and is_likely_viewmodel(b, False, img_w, img_h, conf=b_conf)
         ):
-            body_status[pi] = "viewmodel"
-            reasons[pi] = "viewmodel"
-            continue
+            # Only spare a true close-range corner enemy if it shows an unmistakable compact
+            # overhead red HP bar above the top edge (not weapon paint inside the box).
+            has_real_oh_hp = False
+            if (
+                status == "enemy"
+                and mode.startswith("ow2_")
+                and b_conf >= 0.35
+                and b[1] >= 12.0
+                and (b[2] - b[0]) < img_w * 0.28
+                and (b[2] < img_w - 6.0 or b_conf >= 0.48)
+            ):
+                oh_y1 = max(0, int(round(float(b[1]) - max(18.0, 0.22 * (b[3] - b[1])))))
+                oh_y2 = min(img_h, int(round(float(b[1]) - 2.0)))
+                oh_x1 = max(0, int(round(float(b[0]) + 0.15 * (b[2] - b[0]))))
+                oh_x2 = min(img_w, int(round(float(b[2]) - 0.15 * (b[2] - b[0]))))
+                if oh_x2 > oh_x1 + 4 and oh_y2 > oh_y1 + 2:
+                    oh_roi = image_bgr[oh_y1:oh_y2, oh_x1:oh_x2]
+                    eo, ao = _count_enemy_ally_pixels(oh_roi, mode)
+                    eo = _suppress_painted_wall_red(oh_roi, eo)
+                    if eo >= 14 and eo >= max(14, ao * 3):
+                        has_real_oh_hp = True
+            if not has_real_oh_hp:
+                body_status[pi] = "viewmodel"
+                reasons[pi] = "viewmodel"
+                continue
 
         if (
             has_image
@@ -1341,9 +1466,25 @@ def filter_ally_and_viewmodel_with_reasons(
                         reasons.setdefault(hi, "ally_occluded")
                     break
 
-    # 8. Distant low-confidence (< 0.20) visual verification: keep tiny/occluded distant targets
-    #    that show real enemy red nameplate / HP bar / crisp outline cues; drop unverified props.
+    # 8. Distant low-confidence (< 0.21) visual verification: keep tiny/occluded distant targets
+    #    that show real enemy red nameplate / HP bar / crisp outline cues; drop corpses and props.
     if has_image and mode.startswith("ow2_") and confidences is not None:
+        head_verified_cache: dict[int, bool] = {}
+
+        def _is_verified_head(hi_idx: int) -> bool:
+            if hi_idx in head_verified_cache:
+                return head_verified_cache[hi_idx]
+            try:
+                hc = float(confidences[hi_idx]) if hi_idx < len(confidences) else 1.0
+            except (TypeError, ValueError):
+                hc = 1.0
+            if hc >= 0.24:
+                ok_h = True
+            else:
+                ok_h = _has_verified_ow2_enemy_cue(image_bgr, boxes_xyxy[hi_idx], mode, is_head=True)
+            head_verified_cache[hi_idx] = ok_h
+            return ok_h
+
         for i in range(n):
             if i in reasons or i >= len(confidences):
                 continue
@@ -1351,14 +1492,16 @@ def filter_ally_and_viewmodel_with_reasons(
                 c_val = float(confidences[i])
             except (TypeError, ValueError):
                 continue
-            if c_val >= 0.20:
+            if c_val >= 0.24:
                 continue
             cls_i = int(classes[i])
             if cls_i == player_class:
-                has_kept_head = any(hi not in reasons for hi in owned_heads.get(i, ()))
+                has_kept_head = any(
+                    (hi not in reasons) and _is_verified_head(hi)
+                    for hi in owned_heads.get(i, ())
+                )
                 verified = (
-                    body_status.get(i) == "enemy"
-                    or has_kept_head
+                    has_kept_head
                     or _has_verified_ow2_enemy_cue(image_bgr, boxes_xyxy[i], mode, is_head=False)
                 )
                 if not verified:
@@ -1368,8 +1511,13 @@ def filter_ally_and_viewmodel_with_reasons(
             elif cls_i == head_class:
                 owner = head_owner.get(i, -1)
                 if owner >= 0 and owner not in reasons:
-                    continue
-                if not _has_verified_ow2_enemy_cue(image_bgr, boxes_xyxy[i], mode, is_head=True):
+                    try:
+                        owner_conf = float(confidences[owner]) if owner < len(confidences) else 1.0
+                    except (TypeError, ValueError):
+                        owner_conf = 1.0
+                    if owner_conf >= 0.24:
+                        continue
+                if not _is_verified_head(i):
                     reasons[i] = "low_conf_unverified"
 
     return reasons

@@ -158,8 +158,14 @@ def _merge_distant_zoom_detections(model, image):
         zw, zh = zx2 - zx1, zy2 - zy1
         if zw < 3.0 or zh < 3.0:
             continue
-        # Ignore giant crop-clipped edges; keep genuine distant bodies/heads inside crop.
-        if (zx1 <= 2.0 or zy1 <= 2.0 or zx2 >= cw - 2.0 or zy2 >= ch - 2.0) and max(zw, zh) > 36.0:
+        # Ignore giant crop-clipped edges AND oversized near-field or super-low-conf zoom ghosts;
+        # keep genuine distant tiny heads & distant bodies inside the zoomed crop.
+        max_dim = max(zw, zh)
+        if max_dim > 92.0:
+            continue
+        if (zx1 <= 2.0 or zy1 <= 2.0 or zx2 >= cw - 2.0 or zy2 >= ch - 2.0) and max_dim > 36.0:
+            continue
+        if float(z_conf[i]) < 0.18:
             continue
         gx1, gy1, gx2, gy2 = zx1 + x1c, zy1 + y1c, zx2 + x1c, zy2 + y1c
         g_area = max(1e-6, (gx2 - gx1) * (gy2 - gy1))

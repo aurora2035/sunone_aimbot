@@ -145,7 +145,20 @@ def _same_entity_overlap(a: Sequence[float], b: Sequence[float]) -> bool:
     acx, acy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
     bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
     ratio = area_a / max(1e-6, area_b)
-    return 0.25 <= ratio <= 4.0 and math.hypot(acx - bcx, acy - bcy) <= min(aw, ah, bw, bh) * 0.40
+    if 0.25 <= ratio <= 4.0 and math.hypot(acx - bcx, acy - bcy) <= min(aw, ah, bw, bh) * 0.40:
+        return True
+    # Upper-torso + lower-legs split detections share strong horizontal alignment
+    # and a substantial vertical joint band even when overall box IoU stays below 0.22.
+    ix = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    iy = max(0.0, min(ay2, by2) - max(ay1, by1))
+    if (
+        0.20 <= ratio <= 5.0
+        and (ix / min(aw, bw)) >= 0.65
+        and (iy / min(ah, bh)) >= 0.22
+        and abs(acx - bcx) <= 0.45 * max(aw, bw)
+    ):
+        return True
+    return False
 
 
 def _box_iou(a: Sequence[float], b: Sequence[float]) -> float:
@@ -376,6 +389,7 @@ class TargetSelector:
             lock.track_id = chosen.track_id
         for tid in lock.all_ids():
             lock.forbidden_track_ids.discard(tid)
+        lock.forbidden_track_ids.discard(lock.canonical_id)
 
         dt = ts - lock.last_seen_at
         if is_body or not lock.anchor_is_body:
@@ -422,7 +436,7 @@ class TargetSelector:
             if cand is chosen:
                 continue
             cbox = body_box_map.get(id(cand), cand.xyxy)
-            if _same_entity_overlap(cbox, chosen_box):
+            if _same_entity_overlap(cbox, chosen_box) or _same_entity_overlap(cbox, lock.anchor_xyxy):
                 continue
             for tid in alias_map.get(id(cand), ()):
                 if tid not in own_ids:
@@ -478,8 +492,8 @@ class TargetSelector:
 
         if raw_id_matches:
             jump_limit = (
-                max(135.0, lock.anchor_w * 3.6, lock.anchor_h * 1.9, shift_mag * 2.4 + 80.0)
-                + max(0.0, dt_gap) * 320.0
+                max(115.0, lock.anchor_w * 2.8, lock.anchor_h * 1.45, shift_mag * 1.65 + 55.0)
+                + max(0.0, dt_gap) * 260.0
             )
             valid_id_matches: list[tuple[float, int, Candidate]] = []
             for cand in raw_id_matches:
@@ -492,16 +506,21 @@ class TargetSelector:
                 d_ref = min(d_pred, d_anchor, d_cam)
                 is_primary = int(cand.track_id is not None and cand.track_id == lock.track_id)
 
-                # Reject alias-only teleports onto forbidden bystanders or extreme impossible jumps.
+                # Reject alias-only teleports onto forbidden bystanders AND tracker-swapped teleports onto adjacent people.
                 bystander_hijack = False
-                if (not is_primary) and lock.forbidden_boxes and d_ref > max(48.0, lock.anchor_w * 1.5):
+                if lock.forbidden_boxes and (
+                    ((not is_primary) and d_ref > max(48.0, lock.anchor_w * 1.5))
+                    or (is_primary and d_ref > max(85.0, lock.anchor_w * 2.1, lock.anchor_h * 1.15))
+                ):
                     d_other = min(math.hypot(ccx - fx, ccy - fy) for fx, fy, _, _ in lock.forbidden_boxes)
-                    if d_other < max(22.0, lock.anchor_w * 0.75) and d_other < d_ref * 0.60:
+                    if d_other < max(24.0, lock.anchor_w * 0.80) and d_other < d_ref * 0.58:
                         bystander_hijack = True
                 if d_ref > jump_limit or bystander_hijack or ((not is_primary) and d_ref > max(70.0, lock.anchor_w * 2.2) and len(raw_id_matches) >= 2):
+                    if _same_entity_overlap(cbox, lock.anchor_xyxy):
+                        continue
                     for bad_tid in _c_aliases(cand):
                         lock.alias_ids.discard(bad_tid)
-                        if bad_tid != lock.track_id:
+                        if bad_tid != lock.track_id and bad_tid != lock.canonical_id:
                             lock.forbidden_track_ids.add(bad_tid)
                     continue
                 valid_id_matches.append((d_ref, -is_primary, cand))
@@ -509,15 +528,18 @@ class TargetSelector:
             if valid_id_matches:
                 valid_id_matches.sort(key=lambda item: (item[0] - (8.0 if item[1] < 0 else 0.0), item[0]))
                 best_cand = valid_id_matches[0][2]
-                # If two distinct candidates simultaneously claimed lock IDs (alias collision),
-                # immediately evict the loser's IDs so future frame drops cannot ping-pong.
+                # Only forbid a colliding duplicate if it does NOT physically overlap the winner
+                # (prevents split torso fragments from blacklisting their own primary body TID!).
                 if len(valid_id_matches) > 1:
+                    best_box = _c_box(best_cand)
                     winner_ids = _c_aliases(best_cand)
                     if best_cand.track_id is not None:
                         winner_ids.add(best_cand.track_id)
                     for _, _, loser in valid_id_matches[1:]:
+                        if _same_entity_overlap(_c_box(loser), best_box):
+                            continue
                         for bad_tid in _c_aliases(loser):
-                            if bad_tid not in winner_ids:
+                            if bad_tid not in winner_ids and bad_tid != lock.canonical_id:
                                 lock.alias_ids.discard(bad_tid)
                                 lock.forbidden_track_ids.add(bad_tid)
                 return best_cand
@@ -1335,8 +1357,10 @@ class TargetSelector:
                             bystander_gate = max(48.0, max(cw, ch) * 1.15, max(0.0, ts - lock.last_seen_at) * 420.0)
                             if is_known_tid or (lock.forbidden_boxes and d_other <= bystander_gate and d_other < d_anchor * 0.85):
                                 updated_fb.append((ccx, ccy, cw, ch))
-                                for tid in als:
-                                    lock.forbidden_track_ids.add(tid)
+                                if not _same_entity_overlap(cbox, lock.anchor_xyxy):
+                                    for tid in als:
+                                        if tid != lock.canonical_id and tid != lock.track_id:
+                                            lock.forbidden_track_ids.add(tid)
                         if updated_fb:
                             lock.forbidden_boxes = updated_fb[:16]
                         return None

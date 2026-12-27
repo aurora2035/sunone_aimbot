@@ -429,15 +429,23 @@ class MouseThread:
             self._recent_tracker_moves.clear()
             return (0.0, 0.0)
         now = time.perf_counter() if timestamp is None else float(timestamp)
-        horizon_s = max(0.042, min(0.075, float(getattr(self.controller, "est_lag_s", 0.008)) + 0.018))
-        while self._recent_tracker_moves and (
-            now - self._recent_tracker_moves[0][0] > horizon_s or now < self._recent_tracker_moves[0][0]
-        ):
-            self._recent_tracker_moves.popleft()
-        if not self._recent_tracker_moves:
-            return (0.0, 0.0)
-        dx_deg = sum(m[1] for m in self._recent_tracker_moves)
-        dy_deg = sum(m[2] for m in self._recent_tracker_moves)
+        lag_s = max(0.004, min(0.044, float(getattr(self.controller, "est_lag_s", 0.008))))
+        eff_now = now - lag_s
+        expire_before = eff_now - 0.075
+        dx_deg = 0.0
+        dy_deg = 0.0
+        # Pop and accumulate each lag-matured move exactly once so frames never replay prior shift sums.
+        while self._recent_tracker_moves:
+            m_ts, m_dx, m_dy = self._recent_tracker_moves[0]
+            if m_ts > now + 0.02 or m_ts < expire_before:
+                self._recent_tracker_moves.popleft()
+                continue
+            if m_ts <= eff_now:
+                self._recent_tracker_moves.popleft()
+                dx_deg += m_dx
+                dy_deg += m_dy
+            else:
+                break
         if dx_deg == 0.0 and dy_deg == 0.0:
             return (0.0, 0.0)
         return self.controller.angle_to_pixel_offset(dx_deg, dy_deg)
