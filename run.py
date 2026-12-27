@@ -61,6 +61,78 @@ def perform_detection(model, image):
         return results
 
 
+def _can_rebuild_engine(model_path: str) -> str | None:
+    if not model_path.lower().endswith(".engine"):
+        return None
+    if "cpu" in _device_name() or not torch.cuda.is_available():
+        return None
+    pt_path = os.path.splitext(model_path)[0] + ".pt"
+    return pt_path if os.path.isfile(pt_path) else None
+
+
+def _rebuild_engine_from_pt(model_path: str, pt_path: str) -> str:
+    logger.warning(
+        "[Runtime] Rebuilding TensorRT engine '%s' from '%s' for current NVIDIA GPU...",
+        model_path,
+        pt_path,
+    )
+    export_kwargs = dict(
+        format="engine",
+        imgsz=cfg.ai_model_image_size,
+        dynamic=False,
+        nms=False,
+        simplify=True,
+        workspace=4.0,
+        device=cfg.AI_device,
+    )
+    if _USE_QUANTIZE_ARG:
+        export_kwargs["quantize"] = 16
+    else:
+        export_kwargs["half"] = True
+    exported = str(YOLO(pt_path, task="detect").export(**export_kwargs))
+    onnx_sidecar = os.path.splitext(pt_path)[0] + ".onnx"
+    if os.path.isfile(onnx_sidecar):
+        try:
+            os.remove(onnx_sidecar)
+        except OSError:
+            pass
+    if exported and os.path.isfile(exported) and os.path.abspath(exported) != os.path.abspath(model_path):
+        os.replace(exported, model_path)
+    return model_path
+
+
+def _load_model_with_trt_recovery(model_path: str, warmup_image=None):
+    def _load_and_warm():
+        m = YOLO(model_path, task="detect")
+        img = warmup_image
+        if img is None and model_path.lower().endswith(".engine"):
+            import numpy as np
+            sz = max(32, int(getattr(cfg, "ai_model_image_size", 640)))
+            img = np.zeros((sz, sz, 3), dtype=np.uint8)
+        if img is not None:
+            perform_detection(m, img)
+            if "cpu" not in _device_name() and not cfg.AI_enable_AMD:
+                torch.cuda.synchronize()
+            logger.info("[Runtime] Model warmup complete")
+        return m
+
+    if not os.path.isfile(model_path):
+        pt_path = _can_rebuild_engine(model_path)
+        if pt_path:
+            _rebuild_engine_from_pt(model_path, pt_path)
+        return _load_and_warm()
+
+    try:
+        return _load_and_warm()
+    except Exception as exc:
+        pt_path = _can_rebuild_engine(model_path)
+        if not pt_path:
+            raise
+        logger.warning(f"[Runtime] Existing TensorRT engine failed to load on this GPU ({exc}); rebuilding...")
+        _rebuild_engine_from_pt(model_path, pt_path)
+        return _load_and_warm()
+
+
 def warmup(model, image):
     """Compile kernels / allocate buffers before the first live frame."""
     if image is None:
@@ -86,14 +158,8 @@ def init():
     from logic.session_diag import session_diag
     from logic.shooting import shooting
 
-    try:
-        model = YOLO(f"models/{cfg.AI_model_name}", task="detect")
-    except Exception as e:
-        logger.error(f"An error occurred when loading the AI model:\n{e}")
-        raise SystemExit(0)
-
-    # Let the capture thread produce its first frame, then warm up the model
-    # and refresh the monitor geometry used for angular aim conversion.
+    # Let the capture thread produce its first frame, then load & warm up the model
+    # (auto-rebuilding .engine from .pt if swapped to a different NVIDIA GPU)
     warmup_image, _ = capture.get_frame_with_time()
     mouse.refresh_monitor_size()
     mouse.update_settings()
@@ -114,7 +180,12 @@ def init():
         )
     if getattr(cfg, "diag_lock_track_log", True):
         session_diag.enable(base_dir="logs", cfg=cfg, capture=capture, mouse=mouse)
-    warmup(model, warmup_image)
+
+    try:
+        model = _load_model_with_trt_recovery(f"models/{cfg.AI_model_name}", warmup_image=warmup_image)
+    except Exception as e:
+        logger.error(f"An error occurred when loading the AI model:\n{e}")
+        raise SystemExit(0)
 
     last_log = time.perf_counter()
     frames = 0

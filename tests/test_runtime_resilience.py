@@ -1705,5 +1705,283 @@ class TestMultiEnemyLockAndHotkeyRecorder(unittest.TestCase):
                     sys.modules[k] = v
 
 
+class Test20261226LogRegressionFixes(unittest.TestCase):
+    def test_selector_split_overlap_does_not_poison_forbidden_and_size_jump_reacquires(self):
+        scfg = SelectorConfig(
+            center_x=208.0,
+            center_y=208.0,
+            capture_width=416,
+            capture_height=416,
+            head_hold_ms=140.0,
+            lost_grace_ms=80.0,
+            target_lock_mode="sticky",
+            switch_delay_ms=60.0,
+            switch_max_radius=0.55,
+            lock_strength=0.90,
+            hold_release_ms=160.0,
+        )
+        sel = TargetSelector(scfg)
+
+        # Case A (seg=11 f=44..52): overlapping split boxes for the same entity (IoU < 0.65 but high min-area containment).
+        box_a = Candidate(0, x=204.0, y=195.0, w=58.0, h=110.0, cls=0, confidence=0.82, track_id=95, xyxy=(175.0, 140.0, 233.0, 250.0))
+        box_b = Candidate(1, x=205.0, y=182.0, w=42.0, h=74.0, cls=0, confidence=0.76, track_id=102, xyxy=(184.0, 145.0, 226.0, 219.0))
+        bystander = Candidate(2, x=48.0, y=210.0, w=40.0, h=90.0, cls=0, confidence=0.85, track_id=300, xyxy=(28.0, 165.0, 68.0, 255.0))
+
+        t1 = sel.select([box_a, box_b, bystander], now=10.000, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(t1)
+        self.assertIsNotNone(sel._hold_lock)
+        # Same-entity overlapping box (102) must NOT poison forbidden_track_ids, while true far bystander (300) IS forbidden.
+        self.assertNotIn(102, sel._hold_lock.forbidden_track_ids)
+        self.assertIn(300, sel._hold_lock.forbidden_track_ids)
+
+        # Next frame: primary tid=95 drops out leaving only overlapping split tid=102 + bystander 300; must NOT return None.
+        t2 = sel.select([box_b, bystander], now=10.014, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(t2)
+        self.assertEqual(t2.track_id, 102)
+
+        # Case B (seg=4 f=47->48 / f=128->130): huge box expansion (>10x area jump) while anchored over the same spot.
+        sel_b = TargetSelector(scfg)
+        partial_peek = Candidate(0, x=210.0, y=200.0, w=20.0, h=30.0, cls=0, confidence=0.65, track_id=68, xyxy=(200.0, 185.0, 220.0, 215.0))
+        tb1 = sel_b.select([partial_peek], now=20.000, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(tb1)
+
+        full_body = Candidate(0, x=212.0, y=218.0, w=88.0, h=170.0, cls=0, confidence=0.88, track_id=69, xyxy=(168.0, 133.0, 256.0, 303.0))
+        tb2 = sel_b.select([full_body], now=20.015, aim_active=True, strict_lock=True)
+        self.assertIsNotNone(tb2)
+        self.assertEqual(tb2.track_id, 69)
+
+    def test_aim_controller_resists_fast_cross_gain_runaway_and_smooth_cv_no_osc_stall(self):
+        import math
+        for ls in (0.90, 1.00):
+            p = AimParameters(
+                mode="angular",
+                yaw_deg_per_count=0.0066,
+                sensitivity=15.0,
+                horizontal_fov_deg=103.0,
+                monitor_width=2560,
+                monitor_height=1440,
+                capture_width=416,
+                capture_height=416,
+                smoothing=0.65,
+                min_speed_multiplier=1.0,
+                max_speed_multiplier=1.5,
+                deadzone_counts=0.75,
+                deadzone_deg=0.025,
+                max_counts_per_frame=81.0,
+                input_lag_ms=8.0,
+                prediction_frames=1.25,
+                prediction_max_ms=65.0,
+                velocity_smoothing_ms=28.0,
+                max_target_speed_deg_s=220.0,
+                lock_strength=ls,
+            )
+            for speed_x in (30.0, 55.0):
+                rng = np.random.default_rng(11)
+                ctrl = AimController(p)
+                fps = 75.0
+                dt = 1.0 / fps
+                pending = []
+                cam_x = 0.0
+                cam_y = 0.0
+                late_errs = []
+                osc_stalls = 0
+                for i in range(int(1.2 * fps)):
+                    t_cap = i * dt
+                    still = []
+                    for vt, dx, dy in pending:
+                        if vt <= t_cap:
+                            cam_x += dx
+                            cam_y += dy
+                        else:
+                            still.append((vt, dx, dy))
+                    pending = still
+                    wx = -3.0 + speed_x * t_cap
+                    wy = -0.8 + 4.0 * t_cap
+                    rx = wx - cam_x
+                    ry = wy - cam_y
+                    ox, oy = ctrl.angle_to_pixel_offset(rx, ry)
+                    px = 208.0 + ox + float(rng.normal(0.0, 1.5))
+                    py = 208.0 + oy + float(rng.normal(0.0, 1.5))
+                    t_sent = t_cap + 0.012
+                    out = ctrl.process(px, py, 1, timestamp=t_cap, sent_time=t_sent, active=True)
+                    pending.append((t_sent + 0.012, out.move_x / ctrl._counts_per_deg_x, out.move_y / ctrl._counts_per_deg_y))
+                    if i >= 20:
+                        late_errs.append(math.hypot(rx, ry))
+                        if ctrl._osc_cooldown_x > 0:
+                            osc_stalls += 1
+                self.assertLess(ctrl.eff_gain_scale, 1.15, msg=f"ls={ls} spd={speed_x} scale={ctrl.eff_gain_scale}")
+                self.assertEqual(osc_stalls, 0, msg=f"ls={ls} spd={speed_x} false osc cooldowns={osc_stalls}")
+                rms = math.sqrt(float(np.mean(np.square(late_errs))))
+                self.assertLess(rms, 0.65, msg=f"ls={ls} spd={speed_x} rms={rms}")
+
+    def test_mouse_async_makcu_poll_nonblocking_on_warm_cache_and_sync_on_cold_clear(self):
+        from logic.config_watcher import cfg
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+        saved = {
+            k: sys.modules.get(k)
+            for k in ("logic.visual", "logic.shooting", "logic.ghub", "logic.capture", "logic.mouse")
+        }
+        orig_makcu_move = cfg.makcu_move
+        orig_hw_sw = list(getattr(cfg, "hotkey_switch_target_list", ()))
+
+        class _SlowMakcu:
+            def __init__(self):
+                self.is_connected = True
+                self.connected_port = "COM5"
+                self.active_baudrate = 115200
+                self.state = True
+                self.calls = 0
+
+            def query_button(self, name, wait_s=0.020):
+                self.calls += 1
+                time.sleep(0.035)
+                return self.state
+
+            def cleanup(self):
+                pass
+
+        try:
+            sys.modules["logic.visual"] = SimpleNamespace(
+                visuals=SimpleNamespace(
+                    clear=lambda: None,
+                    draw_target_line=lambda *a, **k: None,
+                    draw_predicted_position=lambda *a, **k: None,
+                    draw_history_point_add_point=lambda *a, **k: None,
+                    draw_bScope=lambda *a, **k: None,
+                    draw_speed=lambda *a, **k: None,
+                    draw_boxes=lambda *a, **k: None,
+                )
+            )
+            sys.modules["logic.shooting"] = SimpleNamespace(
+                shooting=SimpleNamespace(queue=queue.Queue(), makcu=None, submit=lambda *a, **k: None)
+            )
+            sys.modules["logic.ghub"] = SimpleNamespace(gHub=SimpleNamespace(is_available=lambda: False))
+            sys.modules["logic.capture"] = SimpleNamespace(capture=SimpleNamespace(Quit=lambda: None, restart=lambda: None))
+
+            # Temporarily disable hardware connect while instantiating MouseThread in unit test.
+            cfg.makcu_move = False
+            with patch.object(threading.Thread, "start", lambda self: None):
+                sys.modules.pop("logic.mouse", None)
+                import logic.mouse as mouse_mod
+
+            cfg.makcu_move = True
+            slow = _SlowMakcu()
+            m = mouse_mod.mouse
+            m.makcu = slow
+            m._detected_game = "ow2"
+            m._foreground_is_elevated = True
+            m._makcu_btn_cache.clear()
+
+            with patch.object(mouse_mod.input_backend, "is_pressed", return_value=False):
+                # 1. Cold cache (empty) reads synchronously so tests clearing _makcu_btn_cache see immediate state.
+                t0 = time.monotonic()
+                self.assertTrue(m._is_key_pressed("X1MouseButton"))
+                cold_elapsed = time.monotonic() - t0
+                self.assertGreaterEqual(cold_elapsed, 0.025)
+                self.assertEqual(slow.calls, 1)
+
+                # 2. Stale warm cache returns immediately (< 12ms, non-blocking) and triggers background refresh.
+                slow.state = False
+                ts_old, _st, _sup = m._makcu_btn_cache["X1MouseButton"]
+                m._makcu_btn_cache["X1MouseButton"] = (ts_old - 0.10, True, True)
+                t1 = time.monotonic()
+                warm_ret = m._is_key_pressed("X1MouseButton")
+                warm_elapsed = time.monotonic() - t1
+                self.assertTrue(warm_ret)
+                self.assertLess(warm_elapsed, 0.012)
+
+                # Wait briefly for async MakcuBtnPoll worker to commit refreshed state (False).
+                deadline = time.monotonic() + 0.50
+                while time.monotonic() < deadline:
+                    cur = m._makcu_btn_cache.get("X1MouseButton")
+                    if cur is not None and cur[1] is False:
+                        break
+                    time.sleep(0.010)
+                self.assertFalse(m._is_key_pressed("X1MouseButton"))
+                # Wait for MakcuBtnPoll thread cleanup so module unload is clean.
+                worker = getattr(m, "_makcu_poll_worker", None)
+                if worker is not None:
+                    worker.join(timeout=0.50)
+        finally:
+            cfg.makcu_move = orig_makcu_move
+            cfg.hotkey_switch_target_list = orig_hw_sw
+            sys.modules.pop("logic.mouse", None)
+            for k, v in saved.items():
+                if v is None:
+                    sys.modules.pop(k, None)
+                else:
+                    sys.modules[k] = v
+
+
+class TestTensorRTExportAndAutoRebuild(unittest.TestCase):
+    def test_helper_api_export_params_uses_ultralytics_84_quantize_and_static_cudagraph(self):
+        import helper_api
+
+        req = helper_api.ExportRequest(model_name="sunxds_0.8.0.pt", image_size=640, precision="half", add_nms=False)
+        params = helper_api._export_params(req)
+        self.assertEqual(params["format"], "engine")
+        self.assertEqual(params["imgsz"], 640)
+        self.assertFalse(params["dynamic"])
+        self.assertTrue(params["simplify"])
+        self.assertFalse(params["nms"])
+        self.assertEqual(params["quantize"], 16)
+        self.assertNotIn("half", params)
+
+    def test_run_trt_auto_rebuild_from_pt_when_engine_fails_on_new_gpu(self):
+        import importlib
+        import shutil
+
+        run_mod = importlib.import_module("run")
+        from logic.config_watcher import cfg
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = pathlib.Path(td)
+            pt_file = td_path / "dummy.pt"
+            eng_file = td_path / "dummy.engine"
+            onnx_file = td_path / "dummy.onnx"
+            pt_file.write_bytes(b"pt_weights")
+            eng_file.write_bytes(b"stale_sm_engine")
+
+            export_calls = []
+            load_calls = []
+
+            class _FakeYolo:
+                def __init__(self, path, task="detect"):
+                    self.path = str(path)
+                    load_calls.append(self.path)
+                    if self.path.endswith(".engine") and len(load_calls) == 1:
+                        raise RuntimeError("TensorRT model exported with a different GPU architecture")
+
+                def export(self, **kwargs):
+                    export_calls.append(kwargs)
+                    onnx_file.write_bytes(b"tmp_onnx")
+                    eng_file.write_bytes(b"rebuilt_engine")
+                    return str(eng_file)
+
+                def predict(self, **kwargs):
+                    return [SimpleNamespace(boxes=None)]
+
+            orig_dev = cfg.AI_device
+            orig_sz = cfg.ai_model_image_size
+            try:
+                cfg.AI_device = 0
+                cfg.ai_model_image_size = 640
+                with patch.object(run_mod, "YOLO", _FakeYolo), \
+                     patch.object(run_mod.torch.cuda, "is_available", return_value=True), \
+                     patch.object(run_mod.torch.cuda, "synchronize", return_value=None):
+                    rebuilt_model = run_mod._load_model_with_trt_recovery(str(eng_file), warmup_image=None)
+                self.assertEqual(len(export_calls), 1)
+                self.assertEqual(export_calls[0]["format"], "engine")
+                self.assertEqual(export_calls[0]["imgsz"], 640)
+                self.assertEqual(export_calls[0].get("quantize"), 16)
+                self.assertFalse(onnx_file.exists())
+                self.assertEqual(rebuilt_model.path, str(eng_file))
+                self.assertEqual(len(load_calls), 3)  # stale .engine -> .pt export -> rebuilt .engine
+            finally:
+                cfg.AI_device = orig_dev
+                cfg.ai_model_image_size = orig_sz
+
+
 if __name__ == "__main__":
     unittest.main()

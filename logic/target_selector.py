@@ -118,6 +118,36 @@ def active_class_ids(cfg: object) -> tuple[int, ...]:
     return tuple(sorted(ids))
 
 
+def _box_inter_area(a: Sequence[float], b: Sequence[float]) -> float:
+    ix1 = max(float(a[0]), float(b[0]))
+    iy1 = max(float(a[1]), float(b[1]))
+    ix2 = min(float(a[2]), float(b[2]))
+    iy2 = min(float(a[3]), float(b[3]))
+    return max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+
+
+def _same_entity_overlap(a: Sequence[float], b: Sequence[float]) -> bool:
+    """Return True if two boxes likely represent split/partial detections of the same person."""
+    ax1, ay1, ax2, ay2 = (float(v) for v in a)
+    bx1, by1, bx2, by2 = (float(v) for v in b)
+    aw, ah = max(1.0, ax2 - ax1), max(1.0, ay2 - ay1)
+    bw, bh = max(1.0, bx2 - bx1), max(1.0, by2 - by1)
+    inter = _box_inter_area(a, b)
+    if inter <= 0.0:
+        return False
+    area_a = aw * ah
+    area_b = bw * bh
+    iou = inter / max(1e-6, area_a + area_b - inter)
+    if iou >= 0.22:
+        return True
+    if (inter / max(1e-6, min(area_a, area_b))) >= 0.45:
+        return True
+    acx, acy = 0.5 * (ax1 + ax2), 0.5 * (ay1 + ay2)
+    bcx, bcy = 0.5 * (bx1 + bx2), 0.5 * (by1 + by2)
+    ratio = area_a / max(1e-6, area_b)
+    return 0.25 <= ratio <= 4.0 and math.hypot(acx - bcx, acy - bcy) <= min(aw, ah, bw, bh) * 0.40
+
+
 def _box_iou(a: Sequence[float], b: Sequence[float]) -> float:
     ax1, ay1, ax2, ay2 = a
     bx1, by1, bx2, by2 = b
@@ -253,7 +283,7 @@ class TargetSelector:
         lock: "_HoldLockState",
         ts: float,
         hold_release_s: float,
-        isolated_timeout_s: float = 0.18,
+        isolated_timeout_s: float = 0.095,
     ) -> bool:
         if hold_release_s <= 0.0:
             return False
@@ -287,12 +317,14 @@ class TargetSelector:
         for cand in aim_candidates:
             if cand is chosen:
                 continue
+            cbox = body_box_map.get(id(cand), cand.xyxy)
+            if _same_entity_overlap(cbox, abox):
+                continue
             for tid in alias_map.get(id(cand), ()):
                 if tid not in chosen_als:
                     forbidden.add(tid)
             if cand.track_id is not None and cand.track_id not in chosen_als:
                 forbidden.add(cand.track_id)
-            cbox = body_box_map.get(id(cand), cand.xyxy)
             forbidden_boxes.append((
                 0.5 * (cbox[0] + cbox[2]),
                 0.5 * (cbox[1] + cbox[3]),
@@ -384,16 +416,19 @@ class TargetSelector:
         lock.last_seen_at = ts
 
         own_ids = lock.all_ids()
+        chosen_box = body_box_map.get(id(chosen), chosen.xyxy)
         new_forbidden_boxes: list[tuple[float, float, float, float]] = []
         for cand in aim_candidates:
             if cand is chosen:
+                continue
+            cbox = body_box_map.get(id(cand), cand.xyxy)
+            if _same_entity_overlap(cbox, chosen_box):
                 continue
             for tid in alias_map.get(id(cand), ()):
                 if tid not in own_ids:
                     lock.forbidden_track_ids.add(tid)
             if cand.track_id is not None and cand.track_id not in own_ids:
                 lock.forbidden_track_ids.add(cand.track_id)
-            cbox = body_box_map.get(id(cand), cand.xyxy)
             new_forbidden_boxes.append((
                 0.5 * (cbox[0] + cbox[2]),
                 0.5 * (cbox[1] + cbox[3]),
@@ -548,11 +583,13 @@ class TargetSelector:
             matched = False
             rank = dist
             if has_body == lock.anchor_is_body:
-                area_ratio = max(1.0, cw * ch) / anchor_area
-                size_ok = 0.25 <= area_ratio <= 4.0
-                if size_ok and (dist <= gate or ov >= 0.15):
+                area_c = max(1.0, cw * ch)
+                area_ratio = area_c / anchor_area
+                ov_min = _box_inter_area(cbox, pred_box) / max(1.0, min(area_c, anchor_area))
+                size_ok = (0.25 <= area_ratio <= 4.0) or (ov_min >= 0.42)
+                if size_ok and (dist <= gate or ov >= 0.15 or ov_min >= 0.42):
                     matched = True
-                    rank = dist - ov * 40.0
+                    rank = dist - max(ov, ov_min * 0.6) * 40.0
                 elif size_ok and cam_corr_ok:
                     matched = True
                     rank = cam_corr_rank
@@ -650,12 +687,20 @@ class TargetSelector:
         ordered = sorted(candidates, key=lambda c: c.confidence, reverse=True)
         kept: list[Candidate] = []
         for cand in ordered:
-            thresh = 0.55 if cand.cls == head_class else 0.65
+            thresh = 0.50 if cand.cls == head_class else 0.52
+            area_c = max(1e-6, (cand.xyxy[2] - cand.xyxy[0]) * (cand.xyxy[3] - cand.xyxy[1]))
             dup = False
             for prev in kept:
-                if prev.cls == cand.cls and _box_iou(prev.xyxy, cand.xyxy) >= thresh:
-                    dup = True
-                    break
+                if prev.cls == cand.cls:
+                    if _box_iou(prev.xyxy, cand.xyxy) >= thresh:
+                        dup = True
+                        break
+                    area_p = max(1e-6, (prev.xyxy[2] - prev.xyxy[0]) * (prev.xyxy[3] - prev.xyxy[1]))
+                    inter = _box_inter_area(prev.xyxy, cand.xyxy)
+                    ratio = area_c / area_p
+                    if inter > 0.0 and 0.22 <= ratio <= 4.5 and (inter / min(area_p, area_c)) >= 0.68:
+                        dup = True
+                        break
             if not dup:
                 kept.append(cand)
         return kept

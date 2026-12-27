@@ -98,6 +98,10 @@ class MouseThread:
         self._is_admin = _is_process_elevated()
         self._foreground_is_elevated = False
         self._makcu_btn_cache: dict[str, tuple[float, bool, bool]] = {}
+        self._makcu_poll_lock = threading.Lock()
+        self._makcu_poll_pending: set[str] = set()
+        self._makcu_poll_inflight: set[str] = set()
+        self._makcu_poll_worker: threading.Thread | None = None
         self._switch_lock = threading.Lock()
         self._switch_pending = False
         self._switch_prev_down = False
@@ -369,10 +373,11 @@ class MouseThread:
         return self.controller.angle_to_pixel_offset(dx_deg, dy_deg)
 
     def is_lock_track_active(self) -> bool:
+        if cfg.mouse_auto_aim and not (self._foreground_is_own_window or self._foreground_is_non_game):
+            if bool(getattr(cfg, "aim_always_lock_track", True)):
+                return True
         if self.get_lock_track_key_state():
             return True
-        if cfg.mouse_auto_aim and not (self._foreground_is_own_window or self._foreground_is_non_game):
-            return bool(getattr(cfg, "aim_always_lock_track", True))
         return False
 
     def is_aim_active(self) -> bool:
@@ -636,6 +641,45 @@ class MouseThread:
             logger.error("[Mouse] Input backend error: %s", exc)
             return False
 
+    def _ensure_makcu_poll_worker(self) -> None:
+        with self._makcu_poll_lock:
+            if self._makcu_poll_worker is not None and self._makcu_poll_worker.is_alive():
+                return
+
+            def _worker():
+                while True:
+                    with self._makcu_poll_lock:
+                        if not self._makcu_poll_pending:
+                            self._makcu_poll_worker = None
+                            return
+                        name = self._makcu_poll_pending.pop()
+                        self._makcu_poll_inflight.add(name)
+                    try:
+                        mk = self.makcu
+                        if mk is not None and getattr(mk, "is_connected", False):
+                            state = mk.query_button(name, wait_s=0.015)
+                            now = time.monotonic()
+                            if state is None:
+                                self._makcu_btn_cache[name] = (now, False, False)
+                            else:
+                                self._makcu_btn_cache[name] = (now, bool(state), True)
+                    except Exception:
+                        pass
+                    finally:
+                        with self._makcu_poll_lock:
+                            self._makcu_poll_inflight.discard(name)
+
+            t = threading.Thread(target=_worker, name="MakcuBtnPoll", daemon=True)
+            self._makcu_poll_worker = t
+            t.start()
+
+    def _schedule_makcu_button_refresh(self, name: str) -> None:
+        with self._makcu_poll_lock:
+            if name in self._makcu_poll_inflight or name in self._makcu_poll_pending:
+                return
+            self._makcu_poll_pending.add(name)
+        self._ensure_makcu_poll_worker()
+
     def _is_key_pressed(self, key_name: str) -> bool:
         name = str(key_name or "").strip()
         if not name or name.lower() == "none":
@@ -663,9 +707,11 @@ class MouseThread:
                 last_ts, last_state, supported = cached
                 if not supported and (now - last_ts) < 0.50:
                     return False
-                interval = 0.025 if (last_state or self._foreground_is_elevated) else 0.040
-                if (now - last_ts) < interval:
-                    return bool(last_state)
+                interval = 0.020 if (last_state or self._foreground_is_elevated) else 0.035
+                if (now - last_ts) >= interval:
+                    # Refresh asynchronously so the main inference -> aim -> move loop never stalls 8-20ms on serial reads.
+                    self._schedule_makcu_button_refresh(name)
+                return bool(last_state)
             state = self.makcu.query_button(name, wait_s=0.020)
             if state is None:
                 self._makcu_btn_cache[name] = (now, False, False)

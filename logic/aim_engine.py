@@ -274,6 +274,7 @@ class AimController:
         self._prev_angle_y: Optional[float] = None
         self._undershoot_streak: int = 0
         self._overshoot_streak: int = 0
+        self._last_overcross_at: Optional[float] = None
         self._under_exp_x: float = 0.0
         self._under_obs_x: float = 0.0
         self._under_frames_x: int = 0
@@ -618,6 +619,7 @@ class AimController:
             self._prev_angle_y = angle_y
             self._undershoot_streak = 0
             self._overshoot_streak = 0
+            self._last_overcross_at = None
             self._under_exp_x = 0.0
             self._under_obs_x = 0.0
             self._under_frames_x = 0
@@ -656,9 +658,9 @@ class AimController:
                 retired_dx = 0.0
                 retired_dy = 0.0
                 retired_count = 0
-                # Retire stale in-flight moves older than 90ms so they never lock aim indefinitely.
+                # Retire stale in-flight moves older than 75ms so they never lock aim indefinitely.
                 for m in self._moves:
-                    if not m.committed and (cap_time - m.t_sent) >= 0.090:
+                    if not m.committed and (cap_time - m.t_sent) >= 0.075:
                         m.committed = True
                         cam_dx += m.dx_deg
                         cam_dy += m.dy_deg
@@ -688,39 +690,53 @@ class AimController:
                         ref_floor = max(1.0 if self.eff_gain_scale >= 1.8 else 0.55, 4.0 * sigma_ang)
                         ratio_meas = None
                         crossed_zero = False
-                        for prev_a, cur_a, obs_d, def_d, tot_d in (
-                            (self._prev_angle_x, angle_x, obs_dx, def_dx, tot_dx),
-                            (self._prev_angle_y, angle_y, obs_dy, def_dy, tot_dy),
+                        for prev_a, cur_a, obs_d, def_d, tot_d, vel_ax in (
+                            (self._prev_angle_x, angle_x, obs_dx, def_dx, tot_dx, self.vel_x_deg_s),
+                            (self._prev_angle_y, angle_y, obs_dy, def_dy, tot_dy, self.vel_y_deg_s),
                         ):
                             ref = abs(def_d) if abs(def_d) >= ref_floor else abs(tot_d)
                             if ref < ref_floor or prev_a * tot_d <= 0.0 or obs_d * tot_d <= 0.0:
                                 continue
+                            # Remove known target motion contribution (obs_d = cam_d - target_d)
+                            # so fast moving targets crossing zero don't look like mouse sensitivity overshoot.
+                            if abs(vel_ax) >= 14.0 and (len(self._vel_samples) >= 1 or abs(vel_ax) >= 22.0):
+                                obs_cam = obs_d + 0.70 * vel_ax * dt
+                                if obs_cam * tot_d <= 0.0:
+                                    continue
+                                obs_eff = min(abs(obs_d), abs(obs_cam))
+                            else:
+                                obs_eff = abs(obs_d)
                             if (prev_a * cur_a < 0.0) and abs(cur_a) > cross_thresh:
                                 if self.eff_gain_scale >= 1.8 and abs(tot_d) < ref_floor:
                                     continue
-                                r = abs(obs_d) / ref
-                                if r > 1.25:
-                                    ratio_meas = r
+                                if obs_eff > ref * 1.25 + max(0.32, 1.8 * sigma_ang):
+                                    ratio_meas = obs_eff / ref
                                     crossed_zero = True
                                     break
                             if (
                                 abs(tot_d) >= ref_floor
-                                and abs(obs_d) > abs(tot_d) * 1.45 + max(0.55, 3.5 * sigma_ang)
+                                and obs_eff > abs(tot_d) * 1.45 + max(0.55, 3.5 * sigma_ang)
                             ):
                                 denom = max(abs(def_d), abs(tot_d) * 0.70, ref_floor)
-                                ratio_meas = abs(obs_d) / denom
+                                ratio_meas = obs_eff / denom
                                 break
 
                         if ratio_meas is not None and dt <= 0.045:
                             self._overshoot_streak += 1
-                            need_streak = 2 if self.eff_gain_scale >= 2.2 else 1
-                            if (crossed_zero and self._overshoot_streak >= need_streak) or self._overshoot_streak >= 2:
+                            recent_cross = (
+                                crossed_zero
+                                and self._last_overcross_at is not None
+                                and 0.0 < (cap_time - self._last_overcross_at) <= 0.35
+                            )
+                            if crossed_zero:
+                                self._last_overcross_at = cap_time
+                            if recent_cross or self._overshoot_streak >= 2:
                                 overshot = True
-                                k_cap = 2.0 if self.eff_gain_scale >= 1.8 else 3.5
+                                k_cap = 2.0 if self.eff_gain_scale >= 1.8 else 3.2
                                 k_clamped = _clamp(ratio_meas, 1.15, k_cap)
                                 old_scale = self.eff_gain_scale
                                 if crossed_zero:
-                                    blend = (0.55 + 0.45 * k_clamped) if old_scale >= 1.8 else (0.40 + 0.60 * k_clamped)
+                                    blend = (0.55 + 0.45 * k_clamped) if old_scale >= 1.8 else (0.45 + 0.55 * k_clamped)
                                 else:
                                     blend = 0.65 + 0.35 * k_clamped
                                 new_scale = _clamp(old_scale * blend, 0.25, 6.0)
@@ -753,13 +769,13 @@ class AimController:
                             if (
                                 self.eff_gain_scale > 1.05
                                 and ready_k > 0
-                                and math.hypot(self.vel_x_deg_s, self.vel_y_deg_s) < 8.0
+                                and math.hypot(self.vel_x_deg_s, self.vel_y_deg_s) < 28.0
                             ):
-                                high_lag_regime = self.est_lag_s >= 0.040
-                                min_rdy = 0.70 if high_lag_regime else 0.90
-                                max_under_r = 0.72 if high_lag_regime else 0.58
-                                need_u_streak = 3 if high_lag_regime else 4
-                                down_mult = 0.85 if high_lag_regime else 0.88
+                                high_lag_regime = self.est_lag_s >= 0.036
+                                min_rdy = 0.65 if high_lag_regime else 0.85
+                                max_under_r = 0.72 if high_lag_regime else 0.64
+                                need_u_streak = 3
+                                down_mult = 0.82 if high_lag_regime else 0.85
                                 under = False
                                 fast_under = False
                                 for prev_a, cur_a, obs_d, rdy_d in (
@@ -791,13 +807,16 @@ class AimController:
                                 else:
                                     self._undershoot_streak = 0
 
-                    best_k = default_k
+                    base_lag_s = self.params.input_lag_ms / 1000.0
+                    lag_floor_s = max(0.004, 0.70 * base_lag_s)
+                    max_commit_k = sum(1 for m in uncommitted_pre if (cap_time - m.t_sent) >= lag_floor_s)
+                    best_k = min(default_k, max_commit_k)
                     best_adj = float("inf")
                     errs: list[float] = []
                     cum_x = 0.0
                     cum_y = 0.0
                     max_single_move = max(math.hypot(m.dx_deg, m.dy_deg) for m in uncommitted_pre)
-                    for k in range(len(uncommitted_pre) + 1):
+                    for k in range(max_commit_k + 1):
                         wx_k = angle_x + self.cam_visible_x + cum_x
                         wy_k = angle_y + self.cam_visible_y + cum_y
                         err_k = math.hypot(wx_k - pred_wx, wy_k - pred_wy)
@@ -806,11 +825,12 @@ class AimController:
                         if adj < best_adj:
                             best_adj = adj
                             best_k = k
-                        if k < len(uncommitted_pre):
+                        if k < max_commit_k:
                             cum_x += uncommitted_pre[k].dx_deg
                             cum_y += uncommitted_pre[k].dy_deg
 
-                    default_err = errs[default_k]
+                    def_idx = min(default_k, len(errs) - 1)
+                    default_err = errs[def_idx]
                     noise_floor = max(0.45, 2.8 * sigma_ang)
                     move_floor = max(0.80, 3.2 * sigma_ang)
                     if (
@@ -825,19 +845,19 @@ class AimController:
                         if best_k == 0:
                             lb = cap_time - uncommitted_pre[0].t_sent + 0.001
                             if lb > self.est_lag_s:
-                                self.est_lag_s = min(0.070, 0.4 * self.est_lag_s + 0.6 * lb)
-                        elif best_k == len(uncommitted_pre):
-                            ub = max(0.001, cap_time - uncommitted_pre[-1].t_sent - 0.0005)
+                                self.est_lag_s = min(0.055, 0.52 * self.est_lag_s + 0.48 * lb)
+                        elif best_k == max_commit_k and max_commit_k > 0:
+                            ub = max(lag_floor_s, cap_time - uncommitted_pre[max_commit_k - 1].t_sent - 0.0005)
                             if ub < self.est_lag_s:
-                                cand_lag = 0.4 * self.est_lag_s + 0.6 * ub
-                                self.est_lag_s = max(0.001, max(self.est_lag_s * 0.70, cand_lag))
-                        else:
+                                cand_lag = 0.72 * self.est_lag_s + 0.28 * ub
+                                self.est_lag_s = max(lag_floor_s, max(self.est_lag_s * 0.85, cand_lag))
+                        elif 0 < best_k < len(uncommitted_pre):
                             mid = 0.5 * (
                                 (cap_time - uncommitted_pre[best_k - 1].t_sent)
                                 + (cap_time - uncommitted_pre[best_k].t_sent)
                             )
-                            cand_lag = _clamp(0.4 * self.est_lag_s + 0.6 * mid, 0.001, 0.070)
-                            self.est_lag_s = max(self.est_lag_s * 0.70, cand_lag)
+                            cand_lag = _clamp(0.65 * self.est_lag_s + 0.35 * mid, lag_floor_s, 0.055)
+                            self.est_lag_s = max(lag_floor_s, max(self.est_lag_s * 0.85, cand_lag))
                         commit_count = best_k
                     else:
                         commit_count = default_k
@@ -891,14 +911,14 @@ class AimController:
                         (self._under_exp_x, self._under_obs_x, self._under_frames_x),
                         (self._under_exp_y, self._under_obs_y, self._under_frames_y),
                     ):
-                        if n_frames >= 2 and acc_exp >= 1.20 and acc_obs >= obs_floor:
+                        if n_frames >= 3 and acc_exp >= 1.40 and acc_obs >= obs_floor:
                             r = acc_obs / acc_exp
-                            if r < 0.45:
+                            if r < 0.45 and self.eff_gain_scale >= 1.50:
                                 ratio_cand = r if ratio_cand is None else min(ratio_cand, r)
                                 fast_ratio = True
-                            elif high_lag_cum and r < 0.74:
+                            elif high_lag_cum and r < 0.72:
                                 ratio_cand = r if ratio_cand is None else min(ratio_cand, r)
-                            elif (not high_lag_cum) and n_frames >= 4 and acc_exp >= 2.10 and r < 0.62:
+                            elif (not high_lag_cum) and n_frames >= 4 and acc_exp >= 2.10 and r < 0.68:
                                 ratio_cand = r if ratio_cand is None else min(ratio_cand, r)
                     if ratio_cand is not None:
                         old_scale = self.eff_gain_scale
@@ -1035,12 +1055,12 @@ class AimController:
 
                 last_move_mag = math.hypot(cam_dx, cam_dy)
                 raw_spd = math.hypot(raw_vx, raw_vy)
-                spd_cap = min(p.max_target_speed_deg_s, 145.0) if p.lock_strength > 0.60 else min(p.max_target_speed_deg_s, 220.0)
+                spd_cap = min(p.max_target_speed_deg_s, 240.0)
                 unphys_spike = (
                     (last_move_mag > 0.25 or len(self._moves) > 0 or self._osc_cooldown_x > 0 or self._osc_cooldown_y > 0)
                     and raw_spd > spd_cap
-                ) or (p.lock_strength <= 0.60 and raw_spd > max(240.0, spd_cap * 1.35))
-                if overshot or snap_uncertain or (last_move_mag > 1.2 and raw_spd > 85.0) or unphys_spike:
+                ) or (raw_spd > max(260.0, spd_cap * 1.35))
+                if overshot or snap_uncertain or unphys_spike:
                     self._vel_samples.clear()
                     self.vel_x_deg_s *= 0.35 if unphys_spike else 0.5
                     self.vel_y_deg_s *= 0.35 if unphys_spike else 0.5
@@ -1049,6 +1069,8 @@ class AimController:
                     self._vel_samples.append((cap_time, raw_vx, raw_vy))
 
                 # Detect rapid fine-lock zero-crossing oscillation (screen shake) per axis at high lock strength.
+                # Require symmetric ping-pong jumps (both sides >= min_amp) and >= 3 crossings in 0.25s
+                # so smooth constant-velocity target settling never gets penalized with an 8-frame freeze.
                 if (
                     p.lock_strength > 0.60
                     and (not part_changed)
@@ -1056,22 +1078,25 @@ class AimController:
                     and self._prev_angle_x is not None
                     and self._prev_angle_y is not None
                 ):
-                    osc_thresh = max(0.35, 3.0 * sigma_ang)
+                    osc_thresh = max(0.55, 3.6 * sigma_ang)
+                    osc_amp = max(0.24, 1.5 * sigma_ang)
                     for prev_a, cur_a, flip_hist, attr_name, vel_attr in (
                         (self._prev_angle_x, angle_x, self._flip_hist_x, "_osc_cooldown_x", "vel_x_deg_s"),
                         (self._prev_angle_y, angle_y, self._flip_hist_y, "_osc_cooldown_y", "vel_y_deg_s"),
                     ):
                         if (
                             prev_a * cur_a < 0.0
+                            and abs(cur_a) >= osc_amp
+                            and abs(prev_a) >= osc_amp
                             and abs(cur_a) < 1.8
                             and abs(prev_a) < 1.8
                             and abs(cur_a - prev_a) >= osc_thresh
                         ):
                             flip_hist.append(cap_time)
-                            if len(flip_hist) >= 2 and (cap_time - flip_hist[-2]) <= 0.25:
-                                setattr(self, attr_name, 8)
-                                setattr(self, vel_attr, getattr(self, vel_attr) * 0.20)
-                                coh_scale = min(coh_scale, 0.15)
+                            if len(flip_hist) >= 3 and (cap_time - flip_hist[-3]) <= 0.25:
+                                setattr(self, attr_name, 5)
+                                setattr(self, vel_attr, getattr(self, vel_attr) * 0.45)
+                                coh_scale = min(coh_scale, 0.40)
                             elif getattr(self, attr_name) > 0:
                                 setattr(self, attr_name, getattr(self, attr_name) - 1)
                         elif getattr(self, attr_name) > 0:
@@ -1105,8 +1130,8 @@ class AimController:
                         cand_vy = num_y / den
                         if len(recent) >= 2 and spd_num > 1e-6:
                             dir_coh = math.hypot(num_x, num_y) / spd_num
-                            coh_floor = 0.72 if (p.lock_strength > 0.60 and len(recent) == 2) else 0.35
-                            coh_scale = _clamp((dir_coh - coh_floor) / max(0.15, 0.75 - coh_floor), 0.0, 1.0)
+                            coh_floor = 0.48 if (p.lock_strength > 0.60 and len(recent) == 2) else 0.32
+                            coh_scale = _clamp((dir_coh - coh_floor) / max(0.15, 0.72 - coh_floor), 0.0, 1.0)
                         if cand_vx * self.vel_x_deg_s < 0.0 and abs(cand_vx) > 4.0:
                             self.vel_x_deg_s = 0.25 * self.vel_x_deg_s + 0.75 * cand_vx
                         else:
@@ -1210,25 +1235,35 @@ class AimController:
         if base_gain >= 0.999:
             gain = 1.0
         else:
-            ratio_dt = (_clamp(dt_eff, 0.002, 0.035) / (1.0 / 60.0)) ** 0.45
+            dt_clamp = _clamp(dt_eff, 0.002, 0.035)
+            dt_exp = 0.72 if dt_clamp < (1.0 / 60.0) else 0.45
+            ratio_dt = (dt_clamp / (1.0 / 60.0)) ** dt_exp
             gain = 1.0 - (1.0 - base_gain) ** ratio_dt
 
-        if (not target_changed) and (not gap_reset) and p.lock_strength > 0.60:
-            # Large flicks keep high acquisition gain (~0.85), while close fine-lock (< 1.2 deg)
-            # tapers gently (~0.68) plus Nyquist capping under real delay (> 15ms) so it tracks tight without shaking.
-            fine_t = _clamp(err_ang / 1.0, 0.0, 1.0)
-            fine_cap = 0.68 + 0.18 * fine_t
-            gain = min(gain, fine_cap)
-            delay_s = max(self.est_lag_s, _clamp(now - cap_time, 0.0, 0.08))
-            if delay_s > 0.015:
-                lag_frames = _clamp((delay_s + 0.5 * dt_eff) / max(dt_eff, 0.010), 1.0, 3.0)
-                nyquist_cap = _clamp(max(p.smoothing * 0.85, 1.12 / lag_frames), 0.45, 0.92)
+        total_delay_s = self.est_lag_s + _clamp(now - cap_time, 0.0, 0.08)
+        high_frame_lag = (
+            self.eff_gain_scale < 1.35
+            and total_delay_s > max(0.018, 1.55 * dt_eff)
+            and len(self._moves) > 0
+        )
+        if (not target_changed) and (not gap_reset) and (p.lock_strength > 0.60 or high_frame_lag):
+            # Large flicks & undershoot-recovery bursts keep full gain;
+            # fine settle (<1.70 deg) enforces Nyquist-safe damping across loop transport delay.
+            fine_t = _clamp((err_ang - 0.55) / 1.15, 0.0, 1.0)
+            if p.lock_strength > 0.60:
+                fine_cap = 0.68 + (1.0 - 0.68) * fine_t
+                gain = min(gain, fine_cap)
+            if total_delay_s > 0.015 and not (len(self._moves) == 0 and err_ang > 1.2):
+                lag_frames = _clamp((total_delay_s + 0.5 * dt_eff) / max(dt_eff, 0.008), 1.0, 3.2)
+                nyquist_floor = _clamp(max(p.smoothing * 0.78, 1.15 / lag_frames), 0.44, 0.88)
+                top_cap = 0.82 if (self.eff_gain_scale < 1.35 and lag_frames >= 1.85 and len(self._moves) >= 1) else 1.0
+                nyquist_cap = nyquist_floor + (top_cap - nyquist_floor) * fine_t
                 gain = min(gain, nyquist_cap)
 
-        gain_x = gain * 0.55 if self._osc_cooldown_x > 0 else gain
-        gain_y = gain * 0.55 if self._osc_cooldown_y > 0 else gain
-        vx_cmd = 0.0 if self._osc_cooldown_x > 0 else vx_eff
-        vy_cmd = 0.0 if self._osc_cooldown_y > 0 else vy_eff
+        gain_x = gain * 0.65 if self._osc_cooldown_x > 0 else gain
+        gain_y = gain * 0.65 if self._osc_cooldown_y > 0 else gain
+        vx_cmd = vx_eff * (0.45 if self._osc_cooldown_x > 0 else 1.0)
+        vy_cmd = vy_eff * (0.45 if self._osc_cooldown_y > 0 else 1.0)
         if self._osc_cooldown_x > 0:
             pred_x = eff_err_x
         if self._osc_cooldown_y > 0:

@@ -166,3 +166,5 @@ train.yaml
 # Runtime output
 logs/
 screenshots/
+models/*.engine
+models/*.onnx

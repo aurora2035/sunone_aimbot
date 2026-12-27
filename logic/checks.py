@@ -47,7 +47,7 @@ def check_model_fp16():
 
 def Warnings():
     # Capture
-    if cfg.capture_fps >= 120:
+    if cfg.capture_fps > 144:
         logger.warning("A large number of frames per second can affect the behavior of automatic aiming. (Shaking).")
     if cfg.detection_window_width >= 600:
         logger.warning("The object detector window is more than 600 pixels wide, and a large object detector window can have a bad effect on performance.")
@@ -172,9 +172,14 @@ def run_checks():
     _validate_capture_config()
     _validate_torch_device()
 
-    if not os.path.exists(f"models/{cfg.AI_model_name}"):
-        logger.error(f"The AI model {cfg.AI_model_name} has not been found! Check the correctness of the model name in the AI_model_name option.")
-        raise SystemExit(1)
+    model_path = f"models/{cfg.AI_model_name}"
+    if not os.path.exists(model_path):
+        pt_fallback = os.path.splitext(model_path)[0] + ".pt"
+        if cfg.AI_model_name.lower().endswith(".engine") and os.path.exists(pt_fallback) and "cpu" not in str(cfg.AI_device).lower():
+            logger.warning(f"TensorRT engine '{cfg.AI_model_name}' not found; will auto-build from '{os.path.basename(pt_fallback)}' for current GPU.")
+        else:
+            logger.error(f"The AI model {cfg.AI_model_name} has not been found! Check the correctness of the model name in the AI_model_name option.")
+            raise SystemExit(1)
     
     if cfg.AI_model_name.endswith(".onnx"):
         fp16 = check_model_fp16()

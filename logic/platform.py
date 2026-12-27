@@ -23,7 +23,18 @@ def ensure_windows_dpi_awareness():
         pass
 
 
+def ensure_windows_timer_resolution(period_ms: int = 1):
+    if not IS_WINDOWS:
+        return
+    try:
+        import ctypes
+        ctypes.windll.winmm.timeBeginPeriod(int(period_ms))
+    except Exception:
+        pass
+
+
 ensure_windows_dpi_awareness()
+ensure_windows_timer_resolution(1)
 
 
 class InputBackend:

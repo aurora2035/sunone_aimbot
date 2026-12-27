@@ -995,14 +995,29 @@ def _stream_train(payload: TrainRequest):
 
 
 def _export_params(payload: ExportRequest) -> dict[str, Any]:
+    try:
+        from ultralytics.cfg import DEFAULT_CFG_DICT as _ucfg
+        use_quantize = "quantize" in _ucfg
+    except Exception:
+        use_quantize = False
+
     params: dict[str, Any] = {
         "format": "engine",
         "imgsz": payload.image_size,
-        "half": payload.precision == "half",
-        "int8": payload.precision == "int8",
         "device": 0,
+        "dynamic": False,
+        "simplify": True,
         "nms": payload.add_nms and payload.precision != "int8",
     }
+    if use_quantize:
+        if payload.precision == "half":
+            params["quantize"] = 16
+        elif payload.precision == "int8":
+            params["quantize"] = 8
+    else:
+        params["half"] = payload.precision == "half"
+        params["int8"] = payload.precision == "int8"
+
     if payload.precision == "int8":
         params["data"] = payload.data_yaml_path or "logic/game.yaml"
     return params
